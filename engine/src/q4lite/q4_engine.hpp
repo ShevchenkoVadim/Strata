@@ -94,6 +94,14 @@ public:
     // the ids of the NEXT forward() call (a prefill chunk): the engine gathers their PLE rows on the host while the GPU runs the current chunk.  Optional; one use (cleared by forward and reset).
     void hint_next(const int* ids, int n);
 
+    // ---- q4dev pictures (serve's GENI).  Every stage registers an M-RoPE table [max_ctx + 64][3] (t, h, w per cell; strata/kernels/mrope.hpp) for its device at
+    // init, before any CUDA graph is captured (the kernels take the pointer as an argument), filled with the identity: text runs exactly as before.
+    // set_positions writes a request's table (tab = [cells][3], cells <= max_ctx; null = the identity again).  The first stage overlays picture rows on the
+    // embeddings of their cells: set_picture_rows(rows [n_rows][D] host floats, cell_row[cell] = its row or -1); n_rows = 0 = none.  A forward over cells
+    // with picture rows runs on the eager path.  Call both only while the stage is idle.
+    bool set_positions(const int32_t* tab, int cells, std::string& err);
+    bool set_picture_rows(const float* rows, size_t n_rows, const std::vector<int32_t>& cell_row, std::string& err);
+
     // ---- q4dev conversation cache.  snap: the state at pos() (position, PLE context and conv history, the mixers' GDN state and attention indexer tails) as a host
     // blob; restoring it at a later time needs the KV of [0, pos) still in place (the same conversation) or loaded first with kv_load (a parked one).  kv: the KV
     // pages and pooled index keys of [0, pos) of every attention layer.  All copies run on the engine's stream and are complete when the call returns.
@@ -176,6 +184,8 @@ public:
     bool forward(const int* ids, int N, int n_logits, std::vector<float>* logits, std::string& err, int* argmax_out = nullptr);
     bool last_streams(std::vector<float>& out, int rows, std::string& err);
     void hint_next(const int* ids, int n);
+    // q4dev pictures: a request's rows and positions on every stage (Q4Stage::set_positions / set_picture_rows); rows = null / n_rows 0 and tab = null: text
+    bool set_pictures(const float* rows, size_t n_rows, const std::vector<int32_t>& cell_row, const int32_t* tab, int cells, std::string& err);
     size_t snap_bytes() const;
     bool snap_save(uint8_t* host, std::string& err);
     bool snap_load(const uint8_t* host, int& pos_out, std::string& err);

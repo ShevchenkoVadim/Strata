@@ -7,7 +7,10 @@
 //                          vram_ranks=N host_ranks=N ... spec=off images=0 loop=0       then exactly one      READY <max_context> stop
 //   stdin, per request:    GEN <max_new> [temperature=F top_p=F top_k=N min_p=F seed=N penalty_repeat=F penalty_freq=F penalty_present=F penalty_last_n=N pen_from=N] id,id,...
 //                          (Ling's keys plus min_p / penalty_* / pen_from of the Flash-Next engine; `thinking`, pcie_frac, spec_min_p, prefill_pipe are accepted and ignored;
-//                          image=<path> is refused with ERR image: the picture reader is not built yet.)
+//                          image=<path> is refused with ERR image.)
+//                          q4dev: GENI <max_new> [keys ... img_keys=<hex>,<hex>,...] <embeddings file> id,id,...   a prompt with pictures (serve/server.py writes the file: the
+//                          strata-vision records int32 'SVE1', n, nx, ny, n_embd, then n x n_embd floats, in prompt order).  Each picture's rows replace the embeddings of
+//                          its run of <|image_pad|> cells, whose M-RoPE positions are mtmd's (t = p, h = p + y, w = p + x; the text after it continues at p + max(nx, ny)).
 //   stdout, per request:   [RESUME n]  PP <done> <total> <ms> <tok/s> (per prefill chunk)  T <id> (per token)
 //                          STAT prefetch_hit=0 h2d_mb_per_tok=<x> ssd_mb_per_tok=0 decode_tps=<x> prefill_tps=<x>
 //                          DONE <made> <prompt_tokens> <prompt_ms> <decode_ms> <stop|length|cancel|nonfinite> 0 0 <reused> 0 0
@@ -48,7 +51,7 @@ struct ServeCfg {
     int max_ctx = 8192, chunk = 256;
     std::string model_base, tier = "A", extra_info;   // extra_info: more key=value words for the INFO line
     int loop_passes = 0;                              // the owner's Loop: T when it is loaded (INFO loop_passes=T; a request's loop_passes=1 runs the stock single pass), 0 = not loaded
-    int layers = 40, vocab = 248320;
+    int layers = 40, vocab = 248320, n_embd = 2048;
     std::vector<int> eos = {248046, 248044};          // <|im_end|>, <|endoftext|> (generation_config.json)
     int vram_ranks = 0, host_ranks = 0;
     double h2d_mb_per_tok = 0.0;                      // expert bytes the kernels read from host memory per decoded token (tier B), reported in STAT
@@ -159,6 +162,9 @@ struct GenReq {
     int pen_last_n = 64, pen_from = -1;
     bool has_image = false;
     int loop_passes = 0;       // GEN loop_passes=N (0: not given)
+    bool geni = false;         // q4dev pictures: GENI, rows in `emb`, the server's key of each picture in img_keys
+    std::string emb;
+    std::vector<uint64_t> img_keys;
     std::vector<int> ids;
     bool has_penalty() const { return pen_repeat != 1.0f || pen_freq != 0.0f || pen_present != 0.0f; }
 };
@@ -174,10 +180,12 @@ inline bool parse_gen(const std::string& line, GenReq& r, std::string& err) {
         if (j > i) w.push_back(line.substr(i, j - i));
         i = j;
     }
-    if (w.size() < 3 || w[0] != "GEN") {
-        err = "expected: GEN <max_new> [key=value ...] <ids>";
+    r.geni = !w.empty() && w[0] == "GENI";
+    if (w.size() < (r.geni ? 4u : 3u) || (w[0] != "GEN" && !r.geni)) {
+        err = "expected: GEN <max_new> [key=value ...] <ids> or GENI <max_new> [key=value ...] <embeddings file> <ids>";
         return false;
     }
+    if (r.geni) r.emb = w[w.size() - 2];
     char* e = nullptr;
     const long mn = std::strtol(w[1].c_str(), &e, 10);
     if (*e || mn < 0) {
@@ -185,7 +193,7 @@ inline bool parse_gen(const std::string& line, GenReq& r, std::string& err) {
         return false;
     }
     r.max_new = static_cast<int>(mn);
-    for (size_t k = 2; k + 1 < w.size(); ++k) {
+    for (size_t k = 2; k + (r.geni ? 2 : 1) < w.size(); ++k) {
         const size_t eq = w[k].find('=');
         if (eq == std::string::npos) {
             err = "bad key " + w[k];
@@ -205,6 +213,19 @@ inline bool parse_gen(const std::string& line, GenReq& r, std::string& err) {
         else if (key == "penalty_last_n") r.pen_last_n = static_cast<int>(d);
         else if (key == "pen_from") r.pen_from = static_cast<int>(d);
         else if (key == "loop_passes") r.loop_passes = static_cast<int>(d);
+        else if (key == "img_keys") {   // #2228: the server's key of each picture (its normalized bytes' hash), hex, comma separated
+            r.img_keys.clear();
+            const char* q = val.c_str();
+            while (*q) {
+                char* qe = nullptr;
+                const unsigned long long x = std::strtoull(q, &qe, 16);
+                if (qe == q) { r.img_keys.clear(); break; }
+                r.img_keys.push_back(static_cast<uint64_t>(x));
+                if (*qe == ',') q = qe + 1;
+                else if (*qe == '\0') q = qe;
+                else { r.img_keys.clear(); break; }
+            }
+        }
         else if (key == "loop_cd_omega" || key == "loop_cd_thinking") continue;   // the owner's Loop has its own </think> gate: nothing to set per request
         else if (key == "thinking" || key == "pcie_frac" || key == "spec_min_p" || key == "prefill_pipe") continue;   // not ours (the template is Python-side) / tuning keys of other engines
         else {
@@ -226,6 +247,82 @@ inline bool parse_gen(const std::string& line, GenReq& r, std::string& err) {
         if (p < ids.size() && ids[p] == ',') ++p;
     }
     return true;
+}
+
+// q4dev pictures: a GENI request's rows, the row of each prompt cell, the M-RoPE table of every cell (t, h, w; the prompt and the cells after it) and the cache keys
+// (the ids, with every picture cell replaced by a negative value made of the picture's key: two pictures at the same place are not the same prefix)
+constexpr int kImagePad = 248056;   // <|image_pad|> (the PLE hash reads it for picture cells too, as the GGUF engine's qwen4exp.ple.image_token_id)
+inline uint64_t fnv1a(const void* p, size_t n, uint64_t h = 1469598103934665603ull) {
+    const uint8_t* b = static_cast<const uint8_t*>(p);
+    for (size_t i = 0; i < n; ++i) h = (h ^ b[i]) * 1099511628211ull;
+    return h;
+}
+struct Pictures {
+    std::vector<float> rows;
+    std::vector<int32_t> cell_row;   // per prompt cell: its row in `rows`, or -1
+    std::vector<int32_t> mrope;      // [cells][3]
+    std::vector<int> key;            // per prompt cell: the cache key
+    int n_pics = 0;
+};
+inline std::string build_pictures(const std::string& path, const std::vector<int>& ids, int n_embd, const std::vector<uint64_t>& keys, int cells, Pictures& r) {
+    struct Img { int64_t n, nx, ny; size_t off; };
+    std::vector<Img> imgs;
+    std::FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) return "cannot open " + path;
+    std::string ve;
+    while (ve.empty()) {
+        int32_t hdr[5];
+        const size_t got = std::fread(hdr, sizeof(int32_t), 5, f);
+        if (got == 0) break;
+        if (got != 5 || hdr[0] != 0x31455653 || hdr[1] < 1 || hdr[2] < 1 || hdr[3] < 1 || static_cast<int64_t>(hdr[2]) * hdr[3] != hdr[1] || hdr[4] != n_embd) {
+            ve = "bad embeddings file (expected strata-vision records of width " + std::to_string(n_embd) + ")";
+            break;
+        }
+        const size_t off = r.rows.size(), cnt = static_cast<size_t>(hdr[1]) * static_cast<size_t>(hdr[4]);
+        r.rows.resize(off + cnt);
+        if (std::fread(r.rows.data() + off, sizeof(float), cnt, f) != cnt) { ve = "short embeddings file"; break; }
+        imgs.push_back({hdr[1], hdr[2], hdr[3], off});
+    }
+    std::fclose(f);
+    if (!ve.empty()) return ve;
+    const int64_t n = static_cast<int64_t>(ids.size());
+    if (n > cells) return "the prompt is longer than the position table";
+    r.cell_row.assign(static_cast<size_t>(n), -1);
+    r.mrope.assign(static_cast<size_t>(cells) * 3, 0);
+    r.key.assign(ids.begin(), ids.end());
+    auto put = [&](int64_t c, int64_t t, int64_t h, int64_t w) {
+        r.mrope[static_cast<size_t>(c) * 3] = static_cast<int32_t>(t);
+        r.mrope[static_cast<size_t>(c) * 3 + 1] = static_cast<int32_t>(h);
+        r.mrope[static_cast<size_t>(c) * 3 + 2] = static_cast<int32_t>(w);
+    };
+    int64_t p = 0, i = 0;
+    size_t k = 0;
+    while (i < n) {
+        if (ids[static_cast<size_t>(i)] != kImagePad) { put(i, p, p, p); ++p; ++i; continue; }
+        if (k >= imgs.size()) return "the prompt has more images than the embeddings file";
+        const Img& im = imgs[k++];
+        const int64_t grid[3] = {im.n, im.nx, im.ny};
+        uint64_t h = fnv1a(grid, sizeof grid);
+        if (keys.size() == imgs.size()) h = fnv1a(&keys[k - 1], sizeof(uint64_t), h);
+        else h = fnv1a(r.rows.data() + im.off, static_cast<size_t>(im.n) * static_cast<size_t>(n_embd) * sizeof(float), h);
+        for (int64_t j = 0; j < im.n; ++j)
+            if (i + j >= n || ids[static_cast<size_t>(i + j)] != kImagePad)
+                return "image " + std::to_string(k) + " has " + std::to_string(static_cast<long long>(im.n)) + " rows but fewer <|image_pad|> tokens";
+        for (int64_t j = 0; j < im.n; ++j) {
+            const int64_t y = j / im.nx, x = j % im.nx;
+            put(i + j, p, p + y, p + x);
+            r.cell_row[static_cast<size_t>(i + j)] = static_cast<int32_t>(im.off / static_cast<size_t>(n_embd) + static_cast<size_t>(j));
+            const uint64_t kj = fnv1a(&j, sizeof j, h);
+            r.key[static_cast<size_t>(i + j)] = -1 - static_cast<int>(kj >> 34);   // < 0: never a token id
+        }
+        i += im.n;
+        p += std::max(im.nx, im.ny);
+    }
+    if (k != imgs.size()) return "the embeddings file has more images than the prompt";
+    if (n > 0 && ids[static_cast<size_t>(n - 1)] == kImagePad) return "the prompt cannot end in an image";
+    for (int64_t c = n; c < cells; ++c) put(c, p + (c - n), p + (c - n), p + (c - n));
+    r.n_pics = static_cast<int>(imgs.size());
+    return "";
 }
 
 inline bool finite_row(const float* lg, int V) {
@@ -300,6 +397,8 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
     std::string err;
     bool res_bypass = false;   // the Loop mode the resident state was built in (a request of the other mode reads its prompt again)
     std::vector<int> tok;      // the tokens of the resident state (the last request's prompt and what it generated)
+    std::vector<int> tkey;     // q4dev pictures: the same as cache keys (picture cells: their picture's key, see build_pictures); every prefix comparison uses these
+    bool pics_set = false;     // the engine holds a picture request's rows / positions
     int fed = 0;               // positions of tok whose KV / state is resident (== E.pos() when valid)
     std::vector<float> lg;
     std::vector<int> cnt;
@@ -359,7 +458,7 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
         pp = nullptr;
         for (Parked& x : parked) if (x.stamp == ~0ull) pp = &x;
         if (!pp) return false;
-        pp->tok.assign(tok.begin(), tok.begin() + std::min<size_t>(tok.size(), static_cast<size_t>(R)));
+        pp->tok.assign(tkey.begin(), tkey.begin() + std::min<size_t>(tkey.size(), static_cast<size_t>(R)));
         pp->kv_pos = R;
         pp->kv = Pinned(kvb);
         if (mb) pp->mtp = Pinned(mb);
@@ -396,6 +495,12 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
         bool bad_id = false;
         for (int t : q.ids) bad_id = bad_id || t < 0 || t >= V;
         if (bad_id) { proto("ERR token id out of range (vocab %d)", V); return 0; }
+        Pictures pics;   // q4dev pictures
+        if (q.geni) {
+            const std::string pe = build_pictures(q.emb, q.ids, cfg.n_embd, q.img_keys, max_ctx, pics);
+            if (!pe.empty()) { proto("ERR %s", pe.c_str()); return 0; }
+        }
+        const std::vector<int>& qk = q.geni ? pics.key : q.ids;
         std::mt19937_64 rng(q.seed ? q.seed : std::random_device{}());
         const int room = max_ctx - T0 - 1;
         const int limit = std::min(q.max_new, std::max(0, room));
@@ -403,8 +508,8 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
         // ---- prefix reuse
         int common = 0;
         {
-            const int m = std::min<int>(static_cast<int>(tok.size()), T0);
-            while (common < m && tok[common] == q.ids[common]) ++common;
+            const int m = std::min<int>(static_cast<int>(tkey.size()), T0);
+            while (common < m && tkey[common] == qk[common]) ++common;
         }
         int start = 0;
         if (fed > 0 && E.pos() == fed && common >= fed && fed < T0) start = fed;   // the resident state is a prefix of this prompt
@@ -417,7 +522,7 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
             if (bypass != res_bypass) bpos = 0;
             int cpos = 0, ci = -1;                              // ... and of the parked ones
             for (size_t i = 0; i < parked.size(); ++i) {
-                const int li = std::min(lcp(parked[i].tok, q.ids), T0 - 1);
+                const int li = std::min(lcp(parked[i].tok, qk), T0 - 1);
                 for (const Snap& x : parked[i].snaps) if (x.pos <= li && x.pos <= parked[i].kv_pos && x.pos > cpos) { cpos = x.pos; ci = static_cast<int>(i); }
             }
             std::string e2;
@@ -492,6 +597,17 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
         if (cfg.loop_passes >= 2) { E.set_loop_bypass(bypass); res_bypass = bypass; }
         if (spec) spec->resume_at(start);   // keeps the drafter only when it covers exactly the resident positions
         tok.assign(q.ids.begin(), q.ids.end());
+        tkey.assign(qk.begin(), qk.end());
+        if (q.geni || pics_set) {   // the picture rows and positions of this request (or the identity again after one)
+            std::string pe;
+            if (!(q.geni ? E.set_pictures(pics.rows.data(), pics.rows.size() / static_cast<size_t>(cfg.n_embd), pics.cell_row, pics.mrope.data(), max_ctx, pe)
+                         : E.set_pictures(nullptr, 0, {}, nullptr, 0, pe))) {
+                proto("ERR forward: pictures: %s", pe.c_str());
+                return 1;
+            }
+            pics_set = q.geni;
+            if (q.geni) std::fprintf(stderr, "q4dev pictures: %d picture(s), %zu rows, prompt %d tokens (from %d)\n", pics.n_pics, pics.rows.size() / static_cast<size_t>(cfg.n_embd), T0, start);
+        }
         if (start > 0) proto("RESUME %d", start);
 
         // ---- prefill, in chunks
@@ -592,7 +708,8 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
             fed = E.pos();
         }
         const double decode_ms = (now_s() - t1) * 1000.0;
-        if (std::string(finish) == "nonfinite") { tok.clear(); fed = 0; E.reset(); if (spec) spec->reset(); rs.clear(); }   // drop the cached state: the next request reads its prompt from the start
+        if (std::string(finish) == "nonfinite") { tok.clear(); tkey.clear(); fed = 0; E.reset(); if (spec) spec->reset(); rs.clear(); }
+        if (tok.size() > tkey.size()) tkey.insert(tkey.end(), tok.begin() + static_cast<long>(tkey.size()), tok.end());   // the generated tokens are their own keys   // drop the cached state: the next request reads its prompt from the start
         proto("STAT prefetch_hit=0 h2d_mb_per_tok=%.2f ssd_mb_per_tok=0 decode_tps=%.2f prefill_tps=%.1f", cfg.h2d_mb_per_tok, made > 1 ? (made - 1) / std::max(1e-9, decode_ms / 1000.0) : 0.0,
               T0 - start > 0 ? (T0 - start) / std::max(1e-9, prompt_ms / 1000.0) : 0.0);
         proto("DONE %d %d %.1f %.1f %s 0 0 %d 0 0", made, T0, prompt_ms, decode_ms, finish, start);
@@ -630,6 +747,7 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
         rs.clear();
         parked.clear();
         tok.clear();
+        tkey.clear();
         fed = 0;
         E.reset();
         if (spec) spec->reset();
@@ -639,7 +757,7 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
     if (cfg.after_warmup) cfg.after_warmup();
     if (cc_on) std::fprintf(stderr, "q4dev cache: on: %.0f MiB of pinned RAM, a snapshot every %d tokens and at each prompt's end, %d parked conversations, from %d tokens\n", cc_budget / 1048576.0, cc_every, cc_slots, cc_min);
 
-    proto("INFO engine=strata-q4-lite-serve-0 arch=qwen4exp_q4_lite backend=cuda model=%s layers=%d vocab=%d chunk=%d session_reuse=1 tier=%s vram_ranks=%d host_ranks=%d spec=%s images=0 loop=%d%s%s",
+    proto("INFO engine=strata-q4-lite-serve-0 arch=qwen4exp_q4_lite backend=cuda model=%s layers=%d vocab=%d chunk=%d session_reuse=1 tier=%s vram_ranks=%d host_ranks=%d spec=%s images=1 loop=%d%s%s",
           cfg.model_base.c_str(), cfg.layers, V, cfg.chunk, cfg.tier.c_str(), cfg.vram_ranks, cfg.host_ranks, cfg.mtp ? "mtp" : "off", cfg.loop_passes >= 2 ? 1 : 0,
           cfg.loop_passes >= 2 ? (" loop_passes=" + std::to_string(cfg.loop_passes)).c_str() : "", cfg.extra_info.c_str());
     proto("READY %d stop", max_ctx);

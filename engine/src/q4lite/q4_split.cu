@@ -482,6 +482,15 @@ bool Q4Engine::kv_save(int pos, uint8_t* host, std::string& err) {
     }
     return true;
 }
+bool Q4Engine::set_pictures(const float* rows, size_t n_rows, const std::vector<int32_t>& cell_row, const int32_t* tab, int cells, std::string& err) {
+    if (!sync(err)) return false;
+    const DevGuard g(st_.back()->device());
+    for (Q4Stage* s : st_) {
+        if (!ck(cudaSetDevice(s->device()), "cudaSetDevice", err) || !s->set_positions(tab, cells, err)) return false;
+        if (s->is_first() && !s->set_picture_rows(rows, n_rows, cell_row, err)) return false;
+    }
+    return true;
+}
 bool Q4Engine::kv_load(int pos, const uint8_t* host, std::string& err) {
     if (!sync(err)) return false;
     const DevGuard g(st_.back()->device());

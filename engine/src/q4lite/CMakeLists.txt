@@ -55,7 +55,8 @@ endif()
 # --- the CPU core: container reader, S_K codecs, manifest, PLE hash and table reader ---
 add_library(q4lite_core STATIC
   ${engine_root}/src/artifact/strata_reader.cpp
-  ${engine_root}/src/artifact/gguf_reader.cpp
+  # q4dev: gguf_reader.cpp left out: it is a standalone tool (its own main(); its other symbols are header-inline), and once the link pulled it in for a
+  # std::string instantiation it clashed with q4_main's main()
   ${engine_root}/src/artifact/dequant.cpp
   ${engine_root}/src/quant/sk_codecs.cpp
   ${engine_root}/src/platform/direct_file.cpp

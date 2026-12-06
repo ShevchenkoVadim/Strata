@@ -10,6 +10,7 @@
 #include "q4_spec.hpp"
 #include "ling32_kernels.hpp"
 #include "strata/kernels/ngram.hpp"
+#include "strata/kernels/mrope.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -71,6 +72,13 @@ void moe_routed(const GpuModel& m, MoeScratch& ms, int grouped_min_n, int il, in
         gpu::moe_act(m.d_sec4, m.d_experts, lb, d_idx, d_gu, N, c.top_k, c.I_moe, 0.0f, false, d_act, false, s, sp);
         gpu::moe_dn(m.d_sec4, m.d_experts, lb, d_idx, N, c.top_k, c.n_exp, c.D, c.I_moe, d_act, false, d_ye, s, sp);
     }
+}
+// q4dev pictures: x[r] = img[map[r]] for the rows of a chunk with map[r] >= 0 (the cells of a picture's <|image_pad|> run).  grid (N), block 256.
+__global__ void k_put_rows(float* x, const float* img, const int32_t* map, int n) {
+    const int r = blockIdx.x;
+    const int m = map[r];
+    if (m < 0) return;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) x[static_cast<size_t>(r) * n + i] = img[static_cast<size_t>(m) * n + i];
 }
 }  // namespace
 
@@ -147,6 +155,16 @@ struct Q4Stage::Impl {
     int32_t pre_ctx[2] = {0, 0};
     bool pre_valid = false;
     int V = 0;
+    // q4dev pictures (set_positions / set_picture_rows)
+    int32_t* d_mrope = nullptr;         // [mrope_cells][3], registered with strata::kernels::mrope_table_set for this device
+    int mrope_cells = 0;
+    bool mrope_identity = true;
+    float* d_img = nullptr;             // first stage: the request's picture rows [n][D]
+    size_t img_cap = 0;                 // floats
+    std::vector<int32_t> img_map;       // cell -> row (or -1); empty = no pictures
+    int32_t* map_pin[2] = {nullptr, nullptr};
+    int32_t* d_map = nullptr;           // [max_tokens]: the rows of the current chunk
+    bool img_now = false;               // this forward's chunk has picture cells
 };
 
 Q4Stage::Q4Stage() : p_(new Impl) {}
@@ -245,6 +263,17 @@ bool Q4Stage::init(GpuModel& model, const EngineOptions& o, strata::kernels::Ple
         I.hash.init(c.ngram, c.ngram_heads, c.ngram_vocab_base, c.V, c.ngram_seed, 0, c.eos_id);
     }
     if (!dalloc(&I.d_argmax, static_cast<size_t>(opt.logits_rows), "argmax", err) || !dalloc(&I.d_keep, 8, "keep", err) || !dalloc(&I.d_p0, 8, "p0", err)) return false;
+    {   // q4dev pictures: the M-RoPE table of this device (identity), registered before anything is captured; the picture row map of a chunk
+        I.mrope_cells = opt.max_ctx + 64;
+        std::vector<int32_t> id(static_cast<size_t>(I.mrope_cells) * 3);
+        for (int cidx = 0; cidx < I.mrope_cells; ++cidx) id[static_cast<size_t>(cidx) * 3] = id[static_cast<size_t>(cidx) * 3 + 1] = id[static_cast<size_t>(cidx) * 3 + 2] = cidx;
+        if (!dalloc(&I.d_mrope, id.size(), "mrope table", err) || !cu_ok(cudaMemcpy(I.d_mrope, id.data(), id.size() * sizeof(int32_t), cudaMemcpyHostToDevice), "mrope H2D", err) ||
+            !dalloc(&I.d_map, M, "picture map", err))
+            return false;
+        for (int b = 0; b < 2; ++b) if (!cu_ok(cudaMallocHost(reinterpret_cast<void**>(&I.map_pin[b]), M * sizeof(int32_t)), "pinned picture map", err)) return false;
+        strata::kernels::mrope_table_set(I.d_mrope);
+        I.mrope_identity = true;
+    }
     if (!gpu::moe_init(opt.device)) { err = "moe_init failed"; return false; }
     if (!dalloc(&I.moe.ctr, 32, "moe ctr", err)) return false;
     cudaMemset(I.moe.ctr, 0, 32 * sizeof(int));
@@ -329,6 +358,15 @@ void Q4Stage::destroy() {
         if (I.ev_in[b]) { cudaEventDestroy(I.ev_in[b]); I.ev_in[b] = nullptr; }
     }
     if (I.d_argmax) { cudaFree(I.d_argmax); I.d_argmax = nullptr; }
+    if (I.d_mrope) {
+        if (cudaSetDevice(opt.device) == cudaSuccess && strata::kernels::mrope_table() == I.d_mrope) strata::kernels::mrope_table_set(nullptr);
+        cudaFree(I.d_mrope);
+        I.d_mrope = nullptr;
+    }
+    if (I.d_img) { cudaFree(I.d_img); I.d_img = nullptr; I.img_cap = 0; }
+    if (I.d_map) { cudaFree(I.d_map); I.d_map = nullptr; }
+    for (int b = 0; b < 2; ++b) if (I.map_pin[b]) { cudaFreeHost(I.map_pin[b]); I.map_pin[b] = nullptr; }
+    I.img_map.clear();
     I.spec_open = false;
     if (I.ridx) { cudaFree(I.ridx); I.ridx = nullptr; }
     if (I.s) { cudaStreamDestroy(I.s); I.s = nullptr; }
@@ -413,6 +451,42 @@ bool Q4Stage::kv_load(int pos, const uint8_t* host, std::string& err) {
     return cu_ok(cudaStreamSynchronize(I.s), "kv load", err);
 }
 
+bool Q4Stage::set_positions(const int32_t* tab, int cells, std::string& err) {
+    Impl& I = *p_;
+    if (!I.d_mrope) { err = "set_positions: no table"; return false; }
+    if (!tab && I.mrope_identity) return true;
+    if (tab && (cells < 1 || cells > I.mrope_cells)) { err = "set_positions: table larger than the context"; return false; }
+    if (!cu_ok(cudaStreamSynchronize(I.s), "set_positions", err)) return false;
+    std::vector<int32_t> id;
+    const int32_t* src = tab;
+    int n = cells;
+    if (!tab) {
+        n = I.mrope_cells;
+        id.resize(static_cast<size_t>(n) * 3);
+        for (int c = 0; c < n; ++c) id[static_cast<size_t>(c) * 3] = id[static_cast<size_t>(c) * 3 + 1] = id[static_cast<size_t>(c) * 3 + 2] = c;
+        src = id.data();
+    }
+    if (!cu_ok(cudaMemcpy(I.d_mrope, src, static_cast<size_t>(n) * 3 * sizeof(int32_t), cudaMemcpyHostToDevice), "mrope H2D", err)) return false;
+    I.mrope_identity = !tab;
+    return true;
+}
+
+bool Q4Stage::set_picture_rows(const float* rows, size_t n_rows, const std::vector<int32_t>& cell_row, std::string& err) {
+    Impl& I = *p_;
+    I.img_now = false;
+    if (!rows || n_rows == 0) { I.img_map.clear(); return true; }
+    const size_t need = n_rows * static_cast<size_t>(m_->cfg.D);
+    if (!cu_ok(cudaStreamSynchronize(I.s), "set_picture_rows", err)) return false;
+    if (need > I.img_cap) {
+        if (I.d_img) { cudaFree(I.d_img); I.d_img = nullptr; I.img_cap = 0; }
+        if (!dalloc(&I.d_img, need, "picture rows", err)) return false;
+        I.img_cap = need;
+    }
+    if (!cu_ok(cudaMemcpy(I.d_img, rows, need * sizeof(float), cudaMemcpyHostToDevice), "picture rows H2D", err)) return false;
+    I.img_map = cell_row;
+    return true;
+}
+
 void Q4Stage::hint_next(const int* ids, int n) {
     if (!p_) return;
     if (ids && n > 0) p_->hint.assign(ids, ids + n);
@@ -476,6 +550,16 @@ bool Q4Stage::forward(const int* ids, int N, int n_logits, std::vector<float>* l
     cudaEventSynchronize(I.ev_in[turn]);
     std::memcpy(I.ids_pin[turn], ids, static_cast<size_t>(N) * sizeof(int));
     if (!cu_ok(cudaMemcpyAsync(I.d_ids, I.ids_pin[turn], N * sizeof(int), cudaMemcpyHostToDevice, s), "ids H2D", err)) return false;
+    I.img_now = false;
+    if (st_first && !I.img_map.empty()) {   // q4dev pictures: the rows of this chunk's picture cells
+        for (int i = 0; i < N; ++i) {
+            const size_t cell = static_cast<size_t>(pos_ + i);
+            const int32_t v = cell < I.img_map.size() ? I.img_map[cell] : -1;
+            I.map_pin[turn][i] = v;
+            I.img_now = I.img_now || v >= 0;
+        }
+        if (I.img_now && !cu_ok(cudaMemcpyAsync(I.d_map, I.map_pin[turn], N * sizeof(int32_t), cudaMemcpyHostToDevice, s), "picture map H2D", err)) return false;
+    }
     if (st_first && !m_->embed.p) {   // host-resident embedding table: gather the rows of the N tokens
         if (I.ev_emb) cudaEventSynchronize(I.ev_emb);   // q4dev: the previous chunk's rows have left the buffer
         else cudaEventCreateWithFlags(&I.ev_emb, cudaEventDisableTiming);
@@ -493,6 +577,7 @@ bool Q4Stage::forward(const int* ids, int N, int n_logits, std::vector<float>* l
         if (m_->embed.p) L::embed_s8k(m_->embed.p, D, I.d_ids, N, I.x, st);
         else L::embed_s8k(I.d_embrows, D, I.d_iota, N, I.x, st);
         L::fwht128(I.x, I.xr, N, D, st);   // the embedding rows are stored in the FWHT-128 domain
+        if (I.img_now) k_put_rows<<<N, 256, 0, st>>>(I.xr, I.d_img, I.d_map, D);   // q4dev pictures: the reader's rows replace the <|image_pad|> embeddings
         gpu::hc_repeat(I.xr, N, c.hc, D, I.h, st);
     };
     // hyper-connection read: h -> x (the mixed input of the sub-layer) and raw (the inject weights); optionally xr = fwht128(x)
@@ -647,6 +732,7 @@ bool Q4Stage::forward(const int* ids, int N, int n_logits, std::vector<float>* l
         if (!pok) return false;
     }
     cudaEventRecord(I.ev_in[turn], s);   // q4dev: this turn's pinned inputs are on the card once the stream gets here
+    if (I.win_req && I.img_now) { I.win_req = false; err = "a speculative window over picture cells"; return false; }
     if (I.win_req) {
         // ---- graph-based verify window (spec_launch): embed -> layers (window mixers: state untouched) -> head -> argmax -> accept (device keep), then the commit graph.
         // The first window of each size runs eagerly (kernel warm-up), the second one captures the two graphs, later ones launch them.  No host sync here.
@@ -720,7 +806,7 @@ bool Q4Stage::forward(const int* ids, int N, int n_logits, std::vector<float>* l
         I.win_mode = false;
         return ok;
     }
-    const bool graphs = I.graphs && N == 1 && n_logits <= 1 && !opt.capture && !opt.profile && !m_->stager;   // the SSD tier syncs the stream at every MoE layer
+    const bool graphs = I.graphs && N == 1 && n_logits <= 1 && !opt.capture && !opt.profile && !m_->stager && !I.img_now;   // q4dev: picture rows run eagerly   // the SSD tier syncs the stream at every MoE layer
     if (graphs) {
         // ---- decode with CUDA graphs: the GDN / MoE / hyper-connection work between two eager points (the PLE gather, an attention mixer) is one captured graph
         if (I.gdn_pos_dirty || !I.graph_ready) { I.mix->sync_gdn_pos(pos_); I.gdn_pos_dirty = false; }

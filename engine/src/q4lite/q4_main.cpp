@@ -441,6 +441,7 @@ int main(int argc, char** argv) {
         sc.chunk = o.max_tokens;
         sc.layers = model.cfg.n_layers;
         sc.vocab = V;
+        sc.n_embd = model.cfg.D;   // q4dev pictures: the width of a strata-vision row
         // the experts of every stage together (q4dev layer split)
         auto set_stats = [&]() {
             int ev = 0, eh = 0;
