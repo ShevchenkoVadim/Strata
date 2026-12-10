@@ -23,6 +23,117 @@
 
 <p align="center"><sub><b>English</b> · <a href="docs/lang/README.zh-CN.md">简体中文</a> · <a href="docs/lang/README.ja.md">日本語</a> · <a href="docs/lang/README.de.md">Deutsch</a> · <a href="docs/lang/README.fr.md">Français</a> · <a href="docs/lang/README.es.md">Español</a> · <a href="docs/lang/README.pt-BR.md">Português</a> · <a href="docs/lang/README.pl.md">Polski</a></sub></p>
 
+## This fork: `strata-q4-lite` tuned for two RTX 30-series cards
+
+> **Branch `q4lite-batch-decode-prefill`.** Strata v0.2.27 plus changes to its Qwen4-35B-A3B engine `strata-q4-lite`
+> (`engine/src/q4lite`, `engine/src/prefill/gdn_chunk.cu`). They are built and tuned for **NVIDIA Ampere (sm_86)** and
+> run every day on an RTX 3090 (24 GB) + RTX 3080 Ti (12 GB, PCIe x4) with an i9-14900K and 91 GB RAM. Other
+> cards fall back to the stock paths where noted. Not an official Strata release.
+
+### What changed
+
+| Area | Change |
+| --- | --- |
+| **Two cards** | Layer split over several GPUs (`STRATA_Q4_SPLIT="dev:end,dev"`, e.g. `1:14,0` = card 1 runs layers 0-13, card 0 the rest + head + drafter). Streams cross through pinned host buffers (GeForce has no P2P). One host thread per card for prompt reading. |
+| **VRAM** | Before READY, warm-up requests create every CUDA graph and workspace; then experts fill the card down to 512 MiB free. The stock engine captured graphs later, on a full card (`graph instantiate: out of memory`). |
+| **Conversation cache** | State snapshots every 4096 prompt tokens and at the end of each prompt; up to 4 parked conversations in pinned RAM. A follow-up turn or a switch back to a parked conversation resumes instead of re-reading the prompt. |
+| **Pictures** | The server's picture requests (`GENI`) on CUDA: picture rows replace the `<|image_pad|>` embeddings, M-RoPE positions, picture-aware cache keys. The stock CUDA engine had no picture input. |
+| **Long context** | The KV cache takes free VRAM before it evicts experts, and the QSA decode selection uses the split top-k and the halving scorer on Ampere (flat cost per token at any context). |
+| **Parallel requests** | `STRATA_Q4_BATCH=4`: 4 batch slots, each with its own state. All busy slots decode as one batch through one CUDA graph per set of busy slots; a running request is moved into a slot when a second one arrives. |
+| **Decode** | PLE table mapped in RAM (`STRATA_Q4_PLE_IO=ram`) instead of an NVMe read per row; top-64 sampling candidates computed on the card; a wider packed int8 GEMV; packed copies of the dense matrices (`STRATA_Q4_PACK=1`). |
+| **Prefill** | Int8 tensor cores (`mma m16n8k32 s8`, sm_80+) for the routed experts and an int8 GEMM for the dense matrices. Activations are split into 3 int8 terms per 64-group (~22 bits). An 8-warp expert tile with word-wise superblock decode. New GDN chunk kernels (the 64×64 inverse in shared memory, fused forward). The host copy of the experts grows on demand. |
+| **Packed-only matrices** | The original S8_K matrices are freed once their packed copies exist: 1.52 GiB back on the 3090, 0.58 GiB on the 3080 Ti, for experts and the KV cache. GDN `in_proj_qkv` / `in_proj_z` are packed too when they are S8_K (our own conversions). |
+
+Every speed change was checked for output. Most are bit-identical to the code they replace. The rest stay within the
+measured noise of the engine itself: changing the prompt chunk from 512 to 1024 tokens moves the output by KL 0.0047 / 0.0038.
+
+### Test results
+
+Setup: RTX 3090 + RTX 3080 Ti, layer split `1:14,0`, Strata 0.2.27 server (OpenAI API), int8 KV, 256K context,
+Ultra-recipe Qwen4-35B-A3B weights + PLE Q8_0 table + MTP drafter (`--spec 2`), thinking on.
+Prose and code are 2,000-token answers. The 28K test is a 27,976-token prompt with a needle (found every time) + 700 tokens after it.
+
+| | stock engine, RTX 3090 alone | this branch, both cards |
+| --- | ---: | ---: |
+| Prose | 46.6-49.7 tok/s | **115.7 tok/s** |
+| Code | 34.5-36.0 tok/s | **138.8 tok/s** |
+| 28K prompt (time to first token) | 70 s (~400 tok/s) | **8.3 s (3,380 tok/s)** |
+| Decode after the 28K prompt | 53.7-55.3 tok/s | **149.7 tok/s** |
+| Picture (small, colours checked) | not supported on CUDA | **1.0 s** |
+| Next turn of a 12K conversation | full re-read (~30 s) | **0.2-0.4 s** |
+| VRAM left free | ~2 GB (1 GB reserve crashed) | 512 MiB |
+
+**Decode at long context** (code corpus + an essay request, greedy, 1,000 tokens, through the server):
+
+| Context | 16K | 64K | 128K | 160K | 200K | 240K |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| before the long-context fix | 106.4 | 101.0 | 95.3 | 93.1 | 83.1 | 77.6 |
+| **this branch** | **124.0** | **115.7** | **112.6** | **112.1** | **107.1** | **103.6** |
+
+**Parallel requests** (4 slots, greedy 300-token streams, engine directly):
+
+| Streams | 1 | 2 | 3 | 4 |
+| --- | ---: | ---: | ---: | ---: |
+| tok/s each | 113.4 | 81-84 | 65-70 | 54-58 |
+| **tok/s together** | 113.4 | **168.7** | **208.6** | **232.3** |
+
+**Prompt reading, 24K prompt with the drafter** (engine directly, both cards unless noted):
+
+| Step | Time |
+| --- | ---: |
+| stock engine, RTX 3090 alone | 54 s |
+| expert staging + 1024-token chunks, 3090 alone | 18.8 s |
+| two cards, one host thread per card | 12.5 s |
+| int8 tensor cores (first version) | 8.46 s |
+| new GDN kernels, 8-warp int8 expert tile, freed originals | **7.15 s** (prompt alone 6.80 s) |
+
+**Quality** (teacher-forced on 22 texts: docs and Python, 5,632 scored tokens):
+
+| Check | Result |
+| --- | --- |
+| Noise of the engine itself (chunk 512 vs 1024) | KL 0.0047 / 0.0038 |
+| Int8 prefill vs fp16 tensor cores | KL 0.0048 / 0.0041, perplexity 4.773 / 3.474 vs 4.781 / 3.465 |
+| Decode path vs the near-exact packed kernel | KL 0.0041 / 0.0032, perplexity 4.770 / 3.468 |
+| Batch slots vs single requests | same tokens (greedy) |
+| Drafter (MTP) output vs plain decode | identical |
+| Sampled decode, same seed, card top-k vs host | same tokens |
+
+### Build and use
+
+```sh
+# CUDA 13.0 toolkit (e.g. nvidia/cuda:13.0.2-devel-ubuntu24.04 + cmake + ninja)
+cmake -S engine/src/q4lite -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DQ4LITE_CUDA_ARCH=86 \
+      -DQ4LITE_VENDORED_ZSTD=ON '-DCMAKE_BUILD_RPATH=$ORIGIN' -DCMAKE_BUILD_RPATH_USE_ORIGIN=ON
+cmake --build build
+```
+
+The result `build/strata-q4-lite` replaces the binary of the image's engine package
+(`/opt/strata/components/shapes/q4_lite/engine/0.1.74-linux-x86_64-cuda-cuda13`). Control checks each file's SHA-256 against
+the package manifest (`engine-component.json`) but loads unsigned packages. So copy the package, put in the new binary,
+write its hash into the manifest, drop the `signature` field, and mount the copy over that folder. Set
+`STRATA_UPDATE_FEED` to a folder that does not exist, or setup fetches the stock engine. Engine settings go in the
+container's `STRATA_SET`. The set used for the results above:
+
+```
+STRATA_Q4_SPLIT=1:14,0 chunk=1024 STRATA_Q4_PACK=1 STRATA_Q4_BATCH=4 STRATA_Q4_PLE_IO=ram
+```
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `STRATA_Q4_SPLIT` | (one card) | layer split, `dev:end,dev` |
+| `STRATA_Q4_PACK` | off | packed int8 copies of the dense matrices (originals freed) |
+| `STRATA_Q4_PACK_KEEP_ORIG` | off | keep the S8_K originals too |
+| `STRATA_Q4_BATCH` | 0 | batch slots for parallel requests |
+| `STRATA_Q4_PLE_IO` | direct | `ram` = PLE table mapped, faulted in and mlocked (needs `memlock` unlimited) |
+| `STRATA_Q4_TC_MODE` / `STRATA_Q4_MOE_TC_MODE` | 8 on sm_80+ | 8 = int8 tensor cores, 0 = fp16 hi + lo split |
+| `STRATA_Q4_CONV_CACHE_MIB` | 16384 | conversation cache size (0 = off) |
+| `STRATA_Q4_HOST_SAMPLE` | off | sample on the host (the old path) |
+| `STRATA_Q4_GEMV_V2` | on | `0` = the exact packed split GEMV |
+| `STRATA_Q4_TC8W` | on | `0` = the 4-warp int8 expert tile |
+| `STRATA_GDN_KKT_OLD` | off | the old GDN kkt kernel |
+
+---
+
 **Free, open source, and yours to run.** Use Strata on your desktop or with your favorite coding tools. No account needed.
 
 ## Models
