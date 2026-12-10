@@ -11,6 +11,7 @@
 #include "q4_kv_elastic.hpp"
 
 #include "ling32_kernels.hpp"
+#include "strata/kernels/mrope.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -77,7 +78,13 @@ public:
         int x_g = 0, x_a = 0;   // the Loop's extra slots
         for (int p = 1; p < T_; ++p)
             for (int il = opt.loop_core_start; il < opt.loop_core_end; ++il) (c.is_full[il] ? x_a : x_g)++;
-        total = proj + gsc + asc + al(attn_decode_dev_bytes()) + al(attn_win_dev_bytes(as_)) + per_gdn * (n_g + x_g) + per_attn * (n_a + x_a);
+        // q4dev batch slots: contexts 1..C-1 carry only state (no verify buffers, the weights / gammas are shared) and their own decode position record
+        C_ = std::max(1, opt.contexts);
+        cx_.clear();
+        cur_ = 0;
+        if (C_ > 1 && (T_ > 1 || !ke_ || static_cast<int>(opt.kv_ctx.size()) < C_ - 1)) { err = "batch contexts need the elastic KV (one KvElastic per extra context) and no Loop"; return false; }
+        const size_t per_ctx = al(attn_decode_dev_bytes()) + (al(gdn_state_bytes(gs_)) + al(gdn_hist_bytes(gs_))) * n_g + al(ke_ ? attn_state_bytes_ext(as_, max_ctx_) : 0) * n_a;
+        total = proj + gsc + asc + al(attn_decode_dev_bytes()) + al(attn_win_dev_bytes(as_)) + per_gdn * (n_g + x_g) + per_attn * (n_a + x_a) + per_ctx * (C_ - 1);
         MX_CK(cudaMalloc(&arena_, total), err);
         arena_bytes_ = total;
         uint8_t* p = (uint8_t*) arena_;
@@ -156,6 +163,38 @@ public:
                     if (!attn_verify_assign(as_, take(attn_verify_bytes(as_)), a.vb)) { err = "attn verify"; return false; }
                 }
             }
+        cx_.resize(static_cast<size_t>(C_));
+        for (int cc = 1; cc < C_; ++cc) {
+            Ctx& X = cx_[static_cast<size_t>(cc)];
+            X.gdn.assign(nl, {});
+            X.attn.assign(nl, {});
+            X.pos.assign(nl, 0);
+            X.ke = opt.kv_ctx[static_cast<size_t>(cc - 1)];
+            if (!attn_decode_dev_assign(take(attn_decode_dev_bytes()), X.dec)) { err = "attn decode buffers (context)"; return false; }
+            KvPoolSpec sp[4];
+            const int npc = attn_kv_pool_specs(as_, max_ctx_, sp);
+            std::vector<KvElastic::Pool> pools;
+            for (int a = 0; a < n_a; ++a)
+                for (int j = 0; j < npc; ++j) pools.push_back({sp[j].per_cell, sp[j].full});
+            if (!X.ke->init(pools, std::min(opt.kv_init_cells, max_ctx_), err)) return false;
+            int seen = 0;
+            for (int il = 0; il < nl; ++il) {
+                if (!mine(il)) continue;
+                if (!c.is_full[il]) {
+                    G& g = X.gdn[static_cast<size_t>(il)];
+                    g.st.S = (float*) take(gdn_state_bytes(gs_));
+                    g.st.hist = (float*) take(gdn_hist_bytes(gs_));
+                    g.w = gdn_[il].w;
+                } else {
+                    A& a = X.attn[static_cast<size_t>(il)];
+                    uint8_t* pl[4];
+                    for (int j = 0; j < npc; ++j) pl[j] = X.ke->pool(seen * npc + j);
+                    if (!attn_state_assign_ext(as_, max_ctx_, take(attn_state_bytes_ext(as_, max_ctx_)), pl, npc, a.st)) { err = "attn state (context)"; return false; }
+                    ++seen;
+                    a.w = attn_[il].w;
+                }
+            }
+        }
         MX_CK(cudaDeviceSynchronize(), err);
         // warm-up of the graph-capturable decode kernels (lazy attributes / statics must not first run inside a stream capture)
         {
@@ -199,6 +238,11 @@ public:
             }
         }
         reset();
+        for (int cc = 1; cc < C_; ++cc) {
+            if (!set_ctx(cc, err)) return false;
+            reset();
+        }
+        if (!set_ctx(0, err)) return false;
         MX_CK(cudaDeviceSynchronize(), err);
         return true;
     }
@@ -207,6 +251,9 @@ public:
     bool dec_ok_ = true;   // the device-position decode attention passed its warm-up
     bool win_ok_ = true;   // the window kernels (n = 2..4) passed their warm-up
     void destroy() override {
+        cx_.clear();
+        cur_ = 0;
+        C_ = 1;
         if (arena_) { cudaDeviceSynchronize(); cudaFree(arena_); arena_ = nullptr; }
         if (own_) { cudaStreamDestroy(own_); own_ = nullptr; }
         if (global_) { attn_global_release(); global_ = false; }
@@ -436,9 +483,139 @@ public:
     }
     bool ensure_ctx(int cells, std::string& err) override { return !ke_ || ke_->ensure(cells, err); }
 
+    // ---- q4dev batch slots (q4_mixers.hpp).  The active context lives in the members (gdn_, attn_, pos_, dec_, ke_); cx_[c] holds every other one
+    // (cx_[cur_] is empty while cur_ is active).  set_ctx swaps vectors / small structs only.
+    int n_ctx() const override { return C_; }
+    bool set_ctx(int c, std::string& err) override {
+        if (c < 0 || c >= C_) { err = "set_ctx: no context " + std::to_string(c); return false; }
+        if (c == cur_) return true;
+        if (verify_mode_) { err = "set_ctx: a speculative window is open"; return false; }
+        for (size_t il = 0; il < gdn_.size(); ++il)
+            if (gdn_[il].pending || attn_[il].pending) { err = "set_ctx: a speculative window is pending"; return false; }
+        swap_in(cur_);   // the active one back into its storage
+        swap_in(c);      // c into the members
+        cur_ = c;
+        return true;
+    }
+    bool ctx_copy(int src, int dst, int pos, cudaStream_t s, std::string& err) override {
+        if (src < 0 || src >= C_ || dst < 0 || dst >= C_ || src == dst) { err = "ctx_copy: bad contexts"; return false; }
+        if (pos < 0 || pos > max_ctx_) { err = "ctx_copy: bad position"; return false; }
+        if (!ke_at(dst) || !ke_at(dst)->ensure(pos + 1, err)) { if (err.empty()) err = "ctx_copy: no elastic KV"; return false; }
+        for (int il = 0; il < nl_; ++il) {
+            G& a = g_at(src, il);
+            G& b = g_at(dst, il);
+            if (a.st.S) {
+                if (a.pending) { err = "ctx_copy: a speculative window is pending"; return false; }
+                MX_CK(cudaMemcpyAsync(b.st.S, a.st.S, gdn_state_bytes(gs_), cudaMemcpyDeviceToDevice, s), err);
+                MX_CK(cudaMemcpyAsync(b.st.hist, a.st.hist, gdn_hist_bytes(gs_), cudaMemcpyDeviceToDevice, s), err);
+                b.pending = false;
+                b.vb.n = 0;
+            } else if (attn_state_present(a_at(src, il).st)) {
+                A& x = a_at(src, il);
+                A& y = a_at(dst, il);
+                if (x.pending) { err = "ctx_copy: a speculative window is pending"; return false; }
+                std::string why;
+                if (!attn_state_copy(as_, x.st, y.st, pos, s, &why)) { err = "ctx_copy (attention, layer " + std::to_string(il) + "): " + why; return false; }
+                y.pending = false;
+                y.vb.n = 0;
+            }
+        }
+        std::vector<int>& pv = pos_at(dst);
+        for (int& p : pv) p = pos;
+        return true;
+    }
+    bool ensure_ctx_of(int c, int cells, std::string& err) override {
+        if (c < 0 || c >= C_) { err = "ensure_ctx_of: bad context"; return false; }
+        KvElastic* k = ke_at(c);
+        return !k || k->ensure(cells, err);
+    }
+    bool set_rows_pos(int B, const int* ctx, const int* pos, cudaStream_t s, std::string& err) override {
+        if (!m_ || !dec_ok_) { err = "rows: the device-position attention decode is unavailable"; return false; }
+        for (int r = 0; r < B; ++r) {
+            const int c = ctx[r];
+            if (c < 0 || c >= C_ || pos[r] < 0 || pos[r] >= max_ctx_) { err = "rows: bad context / position"; return false; }
+            for (int q = 0; q < r; ++q) if (ctx[q] == c) { err = "rows: a context twice in one step"; return false; }
+            attn_decode_set_pos(as_, dec_at(c), pos[r], s);
+            for (int& p : pos_at(c)) p = pos[r] + 1;
+        }
+        return true;
+    }
+    void set_rows_tables(int B, const int32_t* const* tabs) override { row_tabs_.assign(tabs, tabs + B); }
+    bool gdn_rows(int il, const float* x, const float* xr, int B, const int* ctx, float* y, cudaStream_t s, std::string& err) override {
+        namespace L = strata::ling32::gpu;
+        if (verify_mode_) { err = "gdn_rows: a verify window is open"; return false; }
+        if (B < 1 || B > maxn_) { err = "gdn_rows: B out of range"; return false; }
+        const GdnLayer& W = m_->layers[il].gdn;
+        const Q4Cfg& c = m_->cfg;
+        gemv_dense(W.qkv, xr, B, pj_qkv_, c.conv_dim(), s);
+        gemv_dense(W.z, xr, B, pj_z_, c.val_dim(), s);
+        if (B <= 4) gpu::gemv_f32_pair(W.a, W.b, gs_.hv, D_, x, B, pj_a_, pj_b_, s);
+        else { L::gemv_f32(W.a, gs_.hv, D_, x, B, pj_a_, s); L::gemv_f32(W.b, gs_.hv, D_, x, B, pj_b_, s); }
+        for (int r = 0; r < B; ++r) {
+            G& g = g_at(ctx[r], il);
+            if (!g.st.S) { err = "gdn_rows: layer " + std::to_string(il) + " is not a GDN layer"; return false; }
+            if (g.pending) {   // context 0: a window that was not rolled back was accepted in full
+                if (!gdn_commit(gs_, g.w, g.st, gsc_, g.vb, g.vb.n, s, err)) return false;
+                g.pending = false;
+            }
+            const size_t ru = static_cast<size_t>(r);
+            if (!gdn_run(gs_, g.w, g.st, gsc_, pj_qkv_ + ru * c.conv_dim(), pj_z_ + ru * c.val_dim(), pj_a_ + ru * gs_.hv, pj_b_ + ru * gs_.hv, 1, pj_y_ + ru * c.val_dim(), s, err))
+                return false;
+        }
+        L::fwht128(pj_y_, pj_r_, B, c.val_dim(), s);
+        gemv_dense(W.out, pj_r_, B, y, D_, s);
+        return true;
+    }
+    bool attn_rows(int il, const float* x, const float* xr, int B, const int* ctx, float* y, cudaStream_t s, std::string& err) override {
+        namespace L = strata::ling32::gpu;
+        (void) x;
+        if (verify_mode_) { err = "attn_rows: a verify window is open"; return false; }
+        if (B < 1 || B > maxn_) { err = "attn_rows: B out of range"; return false; }
+        const AttnLayer& W = m_->layers[il].attn;
+        const Q4Cfg& c = m_->cfg;
+        gemv_dense(W.q, xr, B, pj_q_, 2 * c.q_dim(), s);
+        gemv_dense(W.k, xr, B, pj_k_, c.kv_dim(), s);
+        gemv_dense(W.v, xr, B, pj_v_, c.kv_dim(), s);
+        gemv_dense(W.ix_qk, xr, B, pj_ix_, as_.ix_width(), s);
+        const int32_t* tab0 = strata::kernels::mrope_table();
+        for (int r = 0; r < B; ++r) {
+            if (r < static_cast<int>(row_tabs_.size()) && row_tabs_[static_cast<size_t>(r)]) strata::kernels::mrope_table_set(row_tabs_[static_cast<size_t>(r)]);
+            A& a = a_at(ctx[r], il);
+            if (!attn_state_present(a.st)) { err = "attn_rows: layer " + std::to_string(il) + " is not an attention layer"; return false; }
+            a.pending = false;
+            const size_t ru = static_cast<size_t>(r);
+            if (!attn_decode_dev(as_, a.w, a.st, asc_, dec_at(ctx[r]), pj_q_ + ru * 2 * c.q_dim(), pj_k_ + ru * c.kv_dim(), pj_v_ + ru * c.kv_dim(), pj_ix_ + ru * as_.ix_width(),
+                                 pj_o_ + ru * c.q_dim(), s, err)) {
+                strata::kernels::mrope_table_set(tab0);
+                return false;
+            }
+        }
+        strata::kernels::mrope_table_set(tab0);
+        L::fwht128(pj_o_, pj_r_, B, c.q_dim(), s);
+        gemv_dense(W.o, pj_r_, B, y, D_, s);
+        return true;
+    }
+
 private:
     struct G { GdnWeights w; GdnState st; GdnVerifyBuf vb; bool pending = false; };
     struct A { AttnWeights w; AttnState st; AttnVerifyBuf vb; bool pending = false; };
+    struct Ctx { std::vector<G> gdn; std::vector<A> attn; std::vector<int> pos; AttnDecodeDev dec; KvElastic* ke = nullptr; };
+    std::vector<Ctx> cx_;
+    int cur_ = 0, C_ = 1;
+    std::vector<const int32_t*> row_tabs_;
+    void swap_in(int c) {
+        Ctx& X = cx_[static_cast<size_t>(c)];
+        std::swap(gdn_, X.gdn);
+        std::swap(attn_, X.attn);
+        std::swap(pos_, X.pos);
+        std::swap(dec_, X.dec);
+        std::swap(ke_, X.ke);
+    }
+    G& g_at(int c, int il) { return c == cur_ ? gdn_[static_cast<size_t>(il)] : cx_[static_cast<size_t>(c)].gdn[static_cast<size_t>(il)]; }
+    A& a_at(int c, int il) { return c == cur_ ? attn_[static_cast<size_t>(il)] : cx_[static_cast<size_t>(c)].attn[static_cast<size_t>(il)]; }
+    std::vector<int>& pos_at(int c) { return c == cur_ ? pos_ : cx_[static_cast<size_t>(c)].pos; }
+    const AttnDecodeDev& dec_at(int c) const { return c == cur_ ? dec_ : cx_[static_cast<size_t>(c)].dec; }
+    KvElastic* ke_at(int c) const { return c == cur_ ? ke_ : cx_[static_cast<size_t>(c)].ke; }
 
     // a non-null stream for the commit / rollback kernels (the native indexer refuses the default stream); synchronised by rollback() itself
     cudaStream_t rb_stream() {

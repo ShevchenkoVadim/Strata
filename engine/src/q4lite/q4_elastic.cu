@@ -315,11 +315,27 @@ bool ElasticExperts::take(int64_t n, std::vector<unsigned long long>& out) {
     const int64_t new_mapped = mapped_ - n;
     uint64_t lo = I.prefix_bytes(new_mapped, gran_);
     const uint64_t hi = I.prefix_bytes(mapped_, gran_);
-    if (!I.arena) {                      // everything was on the card: the host copy is made now, of the whole prefix (one device-to-host pass)
-        if (cudaMallocHost(reinterpret_cast<void**>(&I.arena), static_cast<size_t>(I.total)) != cudaSuccess) { I.arena = nullptr; (void) cudaGetLastError(); return false; }
-        I.arena_lo = 0;
-        I.arena_hi = I.total;
-        lo = 0;
+    // q4dev: the pinned host copy covers only the top of the pool that may leave the card and grows downward in steps (STRATA_Q4_ELASTIC_HOST_MIB, 1024; was: the whole
+    // pool, 15 GiB on the 3090, pinned and copied at the first take - ~3.5 s of the first long prompt after every load).  Only the leaving range is copied from the card: a
+    // part of the arena below it is written by the take that moves it (give() reads only ranges a take wrote).
+    {
+        static const uint64_t step = [] { const char* e = std::getenv("STRATA_Q4_ELASTIC_HOST_MIB"); const long v = e && *e ? std::atol(e) : 1024; return static_cast<uint64_t>(v > 0 ? v : 1024) << 20; }();
+        const uint64_t need_lo = I.slab_floor(lo);
+        if (!I.arena || need_lo < I.arena_lo) {
+            const uint64_t cur_lo = I.arena ? I.arena_lo : I.total;
+            uint64_t new_lo = std::min<uint64_t>(need_lo, cur_lo > step ? cur_lo - step : 0);
+            new_lo = I.slab_floor(new_lo);
+            uint8_t* na = nullptr;
+            if (cudaMallocHost(reinterpret_cast<void**>(&na), static_cast<size_t>(I.total - new_lo)) != cudaSuccess) { (void) cudaGetLastError(); return false; }
+            if (I.arena) {
+                std::memcpy(na + (I.arena_lo - new_lo), I.arena, static_cast<size_t>(I.arena_hi - I.arena_lo));
+                cudaFreeHost(I.arena);
+            } else {
+                I.arena_hi = I.total;
+            }
+            I.arena = na;
+            I.arena_lo = new_lo;
+        }
     }
     lo = I.slab_floor(lo);               // a slab cut by the chunk boundary goes whole
     if (lo < I.arena_lo) return false;   // the pinned home of the card prefix (--ram-budget-mib) is used up

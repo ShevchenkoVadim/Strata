@@ -352,6 +352,18 @@ bool attn_blob_io(const AttnShape& s, const AttnState& st, int pos, bool full, u
     return true;
 }
 
+bool attn_state_copy(const AttnShape& s, const AttnState& src, const AttnState& dst, int pos, cudaStream_t stream, std::string* why) {
+    BlobSeg a[8], b[8];
+    const int n = attn_blob_segs(s, src, pos, true, a), m = attn_blob_segs(s, dst, pos, true, b);
+    if (n != m || src.kv_fmt != dst.kv_fmt || src.max_ctx != dst.max_ctx) { if (why) *why = "the two states differ in shape"; return false; }
+    for (int i = 0; i < n; ++i) {
+        if (!a[i].dev || !b[i].dev || a[i].bytes != b[i].bytes) { if (why) *why = "segment " + std::to_string(i) + " is missing"; return false; }
+        const cudaError_t e = cudaMemcpyAsync(b[i].dev, a[i].dev, a[i].bytes, cudaMemcpyDeviceToDevice, stream);
+        if (e != cudaSuccess) { (void) cudaGetLastError(); if (why) *why = "segment " + std::to_string(i) + ": " + cudaGetErrorString(e); return false; }
+    }
+    return true;
+}
+
 void attn_state_reset(const AttnShape& s, const AttnState& st, cudaStream_t stream) {
     const size_t pages = (size_t) st.max_ctx / 4;
     cudaMemsetAsync(st.ix_tail, 0, (size_t) kTail * s.ixd * 4, stream);

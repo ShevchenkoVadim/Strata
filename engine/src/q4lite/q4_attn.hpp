@@ -75,6 +75,8 @@ void attn_state_reset(const AttnShape& s, const AttnState& st, cudaStream_t stre
 // pooled entry up to the open block (a parked conversation).  attn_blob_io enqueues async copies on `stream` (host must be pinned for speed); the caller synchronises.
 size_t attn_blob_bytes(const AttnShape& s, const AttnState& st, int pos, bool full);
 bool attn_blob_io(const AttnShape& s, const AttnState& st, int pos, bool full, uint8_t* host, bool save, cudaStream_t stream, std::string* why = nullptr);
+// q4dev batch slots: the full blob of src at pos (KV pages, pooled keys, tails) copied onto dst on the card (same shape and format; dst's pools must hold pos cells)
+bool attn_state_copy(const AttnShape& s, const AttnState& src, const AttnState& dst, int pos, cudaStream_t stream, std::string* why = nullptr);
 
 // per-call scratch for up to max_n tokens
 struct AttnScratch {

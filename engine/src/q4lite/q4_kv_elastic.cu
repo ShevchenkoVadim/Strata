@@ -76,8 +76,27 @@ bool KvElastic::ensure(int64_t cells, std::string& err) {
     if (total_delta == 0) return true;
     std::vector<unsigned long long> h;
     h.reserve(static_cast<size_t>(total_delta));
+    int64_t from_free = 0;
+    if (src_ && free_floor_) {   // q4dev: free card memory above the floor first; only the rest comes from the experts
+        size_t fr = 0, tot = 0;
+        if (cudaMemGetInfo(&fr, &tot) == cudaSuccess && fr > free_floor_ + I.gran) {
+            const int64_t avail = static_cast<int64_t>((fr - free_floor_) / I.gran);
+            for (int64_t i = 0; i < std::min(avail, total_delta); ++i) {
+                const unsigned long long c = core::vmm_chunk_new();
+                if (!c) { (void) cudaGetLastError(); break; }
+                h.push_back(c);
+            }
+        } else {
+            (void) cudaGetLastError();
+        }
+        from_free = static_cast<int64_t>(h.size());
+    }
     if (src_) {
-        if (!src_->take(total_delta, h)) { err = "the KV cannot grow to " + std::to_string(cells) + " cells: no expert chunk left to give (the card is too small for this context)"; return false; }
+        if (total_delta > from_free && !src_->take(total_delta - from_free, h)) {
+            for (int64_t i = 0; i < from_free; ++i) core::vmm_chunk_free(h[static_cast<size_t>(i)]);
+            err = "the KV cannot grow to " + std::to_string(cells) + " cells: no expert chunk left to give (the card is too small for this context)";
+            return false;
+        }
     } else {
         for (int64_t i = 0; i < total_delta; ++i) {
             const unsigned long long c = core::vmm_chunk_new();
@@ -96,7 +115,11 @@ bool KvElastic::ensure(int64_t cells, std::string& err) {
         const cudaError_t se = cudaDeviceSynchronize();
         if (se != cudaSuccess) { err = std::string("the card reports ") + cudaGetErrorString(se) + " after the KV mapped its chunks"; return false; }
     }
-    if (src_) std::fprintf(stderr, "q4lite elastic: KV grows to %lld cells (%lld chunks taken from the experts)\n", static_cast<long long>(cells), static_cast<long long>(total_delta));
+    if (src_) {
+        if (from_free) std::fprintf(stderr, "q4lite elastic: KV grows to %lld cells (%lld chunks of free memory, %lld taken from the experts)\n", static_cast<long long>(cells),
+                                    static_cast<long long>(from_free), static_cast<long long>(total_delta - from_free));
+        else std::fprintf(stderr, "q4lite elastic: KV grows to %lld cells (%lld chunks taken from the experts)\n", static_cast<long long>(cells), static_cast<long long>(total_delta));
+    }
     return true;
 }
 

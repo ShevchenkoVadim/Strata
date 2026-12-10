@@ -28,6 +28,9 @@ public:
     bool init(const std::vector<Pool>& pools, int64_t init_cells, std::string& err);
     void release();
     void set_source(ChunkPool* src) { src_ = src; }
+    // q4dev: growing maps fresh chunks from the card's free memory first while more than `bytes` stay free, and takes expert chunks from the source only
+    // for the rest (0 = always the source, the stock rule).  Set after the serve warm-up, when every graph and workspace exists.
+    void set_free_floor(uint64_t bytes) { free_floor_ = bytes; }
 
     uint8_t* pool(int i) const;
     int64_t cells_mapped() const;                 // cells every pool can hold now (the smallest)
@@ -43,6 +46,7 @@ private:
     struct Impl;
     Impl* p_ = nullptr;
     ChunkPool* src_ = nullptr;
+    uint64_t free_floor_ = 0;
 };
 
 }  // namespace strata::q4lite

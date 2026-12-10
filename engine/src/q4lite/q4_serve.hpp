@@ -25,6 +25,7 @@
 
 #include "q4_engine.hpp"
 #include "q4_mtp.hpp"
+#include "q4_topk.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -59,6 +60,7 @@ struct ServeCfg {
     int spec_k = 2;                                   // drafts per round
     // q4dev: called once after the warm-up requests (every CUDA graph and lazily allocated workspace exists then): the caller fills the card with experts
     std::function<void()> after_warmup;
+    int batch_slots = 0;                              // q4dev batch slots (STRATA_Q4_BATCH): parallel requests in contexts 1..N (INFO batch_slots=N)
 };
 
 namespace serve_detail {
@@ -110,10 +112,15 @@ inline int lcp(const std::vector<int>& a, const std::vector<int>& b) { const siz
 
 inline double now_s() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 
-// stdin on its own thread: STOP is seen while a request runs
+// stdin on its own thread: STOP (and q4dev: BSTOP <slot>) is seen while a request runs
 class LineInput {
+public:
+    static constexpr int kMaxSlots = 16;
+private:
     struct State {
         std::atomic<bool> stop{false};
+        std::atomic<bool> bstop[kMaxSlots];
+        State() { for (auto& b : bstop) b.store(false); }
         std::mutex mutex;
         std::condition_variable ready;
         std::deque<std::string> lines;
@@ -123,6 +130,7 @@ class LineInput {
 
 public:
     std::atomic<bool>& stop = state_->stop;
+    std::atomic<bool>* bstop = state_->bstop;
     void start() {
         std::thread([state = state_] {
             std::string line;
@@ -130,6 +138,11 @@ public:
                 while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
                 if (line == "STOP") {
                     state->stop.store(true);
+                    continue;
+                }
+                if (line.compare(0, 6, "BSTOP ") == 0) {   // q4dev batch slots: end that slot at its next step (an idle slot: nothing)
+                    const int sl = std::atoi(line.c_str() + 6);
+                    if (sl >= 0 && sl < kMaxSlots) state->bstop[sl].store(true);
                     continue;
                 }
                 const bool quit = line == "QUIT";
@@ -142,6 +155,14 @@ public:
             state->eof = true;
             state->ready.notify_all();
         }).detach();
+    }
+    bool try_next(std::string& out, bool& eof) {   // q4dev: without waiting (false: no line now; eof set when the input has ended)
+        std::lock_guard<std::mutex> lk(state_->mutex);
+        eof = state_->lines.empty() && state_->eof;
+        if (state_->lines.empty()) return false;
+        out = std::move(state_->lines.front());
+        state_->lines.pop_front();
+        return true;
     }
     bool next(std::string& out) {   // false at EOF with nothing left
         std::unique_lock<std::mutex> lk(state_->mutex);
@@ -227,7 +248,7 @@ inline bool parse_gen(const std::string& line, GenReq& r, std::string& err) {
             }
         }
         else if (key == "loop_cd_omega" || key == "loop_cd_thinking") continue;   // the owner's Loop has its own </think> gate: nothing to set per request
-        else if (key == "thinking" || key == "pcie_frac" || key == "spec_min_p" || key == "prefill_pipe") continue;   // not ours (the template is Python-side) / tuning keys of other engines
+        else if (key == "thinking" || key == "pcie_frac" || key == "spec_min_p" || key == "prefill_pipe" || key == "slot_read") continue;   // not ours (the template is Python-side) / tuning keys of other engines
         else {
             err = "unsupported key " + key;
             return false;
@@ -350,6 +371,25 @@ inline void apply_penalties(float* lg, int V, const GenReq& q, const std::vector
     }
 }
 
+// the softmax(/T), min_p and top-p cuts and the draw over the n best candidates (sorted)
+inline int pick_sorted(const float* val, const int* idx, int n, const GenReq& q, std::mt19937_64& rng) {
+    double pr[64], z = 0;
+    for (int i = 0; i < n; ++i) { pr[i] = std::exp((static_cast<double>(val[i]) - val[0]) / q.temperature); z += pr[i]; }
+    int cut = n;
+    if (q.min_p > 0.0f) {   // relative to the best candidate (pr[0] == 1)
+        int c2 = 1;
+        while (c2 < n && pr[c2] >= q.min_p) ++c2;
+        cut = std::min(cut, c2);
+    }
+    double acc = 0;
+    if (q.top_p < 1.0f) for (int i = 0; i < cut; ++i) { acc += pr[i] / z; if (acc >= q.top_p) { cut = i + 1; break; } }
+    double zc = 0;
+    for (int i = 0; i < cut; ++i) zc += pr[i];
+    double r = std::uniform_real_distribution<double>(0, zc)(rng);
+    for (int i = 0; i < cut; ++i) { r -= pr[i]; if (r <= 0) return idx[i]; }
+    return idx[cut - 1];
+}
+
 // greedy: the first index of the maximum.  Sampling: the top-k (<= 64, sorted by logit, ties by index), softmax(/T), the min_p and top-p cuts (the token that crosses is kept), renormalise, draw.
 inline int pick(const float* lg, int V, const GenReq& q, std::mt19937_64& rng) {
     if (q.temperature <= 0.0f) {
@@ -369,21 +409,17 @@ inline int pick(const float* lg, int V, const GenReq& q, std::mt19937_64& rng) {
         val[p] = x;
         idx[p] = i;
     }
-    double pr[64], z = 0;
-    for (int i = 0; i < n; ++i) { pr[i] = std::exp((static_cast<double>(val[i]) - val[0]) / q.temperature); z += pr[i]; }
-    int cut = n;
-    if (q.min_p > 0.0f) {   // relative to the best candidate (pr[0] == 1)
-        int c2 = 1;
-        while (c2 < n && pr[c2] >= q.min_p) ++c2;
-        cut = std::min(cut, c2);
-    }
-    double acc = 0;
-    if (q.top_p < 1.0f) for (int i = 0; i < cut; ++i) { acc += pr[i] / z; if (acc >= q.top_p) { cut = i + 1; break; } }
-    double zc = 0;
-    for (int i = 0; i < cut; ++i) zc += pr[i];
-    double r = std::uniform_real_distribution<double>(0, zc)(rng);
-    for (int i = 0; i < cut; ++i) { r -= pr[i]; if (r <= 0) return idx[i]; }
-    return idx[cut - 1];
+    return pick_sorted(val, idx, n, q, rng);
+}
+
+// q4dev: the same draw from the card's top-64 keys of a finite row without penalties (q4_topk.hpp): their first K are pick()'s K
+inline int pick_keys(const uint64_t* keys, const GenReq& q, std::mt19937_64& rng) {
+    if (q.temperature <= 0.0f) return topk_idx(keys[0]);
+    const int K = std::min(std::max(1, q.top_k), 64);
+    int idx[64];
+    float val[64];
+    for (int i = 0; i < K; ++i) { val[i] = topk_val(keys[i]); idx[i] = topk_idx(keys[i]); }
+    return pick_sorted(val, idx, K, q, rng);
 }
 
 }  // namespace serve_detail
@@ -406,6 +442,27 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
     if (cfg.mtp) spec.reset(new SpecDecoder(E, *cfg.mtp, cfg.spec_k));
     auto is_eos = [&](int t) { return std::find(cfg.eos.begin(), cfg.eos.end(), t) != cfg.eos.end(); };
 
+    // ---- q4dev batch slots (cfg.batch_slots, docs/batch-protocol-spec.md): slot s decodes in engine context s + 1; context 0 is the solo path above.  Each slot
+    // keeps its conversation after it ends (tokens, keys, snapshots): the next turn routed to it, a promotion of the solo request, a solo request continuing it.
+    const int NS = std::min(std::max(0, cfg.batch_slots), LineInput::kMaxSlots);
+    struct SlotSt {
+        bool active = false;          // between BADM s 1 and BDONE s
+        GenReq q;                     // its sampling keys (ids dropped)
+        std::mt19937_64 rng;
+        std::vector<int> tok, tkey;   // the resident conversation: tokens (prompt + generated) and cache keys
+        int fed = 0;                  // positions resident in its context
+        std::vector<Snap> rs;         // snapshots of it
+        bool pics = false;            // its context's M-RoPE table holds a picture request's positions
+        int produced = 0, limit = 0, next = -1;
+        double t0 = 0;
+    };
+    std::vector<SlotSt> sl(static_cast<size_t>(NS));
+    std::vector<float> lgB;
+    std::vector<uint64_t> bkeys(static_cast<size_t>(16) * kTopK);   // q4dev: the slot step's top-64 keys and non-finite counts (topk_rows)
+    std::vector<int> bnf(16);
+    static const bool host_sample = [] { const char* e = std::getenv("STRATA_Q4_HOST_SAMPLE"); return e && *e && *e != '0'; }();
+    const double dshare = [] { const char* e = std::getenv("STRATA_Q4_BATCH_DECODE_SHARE"); return e ? std::max(0.0, std::atof(e)) : 0.5; }();
+
     // ---- q4dev conversation cache (see Snap / Parked).  STRATA_Q4_CONV_CACHE_MIB (16384; 0 = off: the stock single-conversation reuse), STRATA_Q4_CKPT_EVERY (4096 tokens),
     // STRATA_Q4_CONV_MIN (1024: shorter prompts take no snapshots and are not parked), STRATA_Q4_CONV_SLOTS (4 parked conversations)
     const uint64_t cc_budget = static_cast<uint64_t>(std::max(0, env_or("STRATA_Q4_CONV_CACHE_MIB", 16384))) << 20;
@@ -414,7 +471,13 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
     std::vector<Snap> rs;            // snapshots of the resident conversation, ascending pos
     std::vector<Parked> parked;
     uint64_t cc_tick = 0;
-    auto cc_used = [&]() { size_t b = 0; for (const Snap& x : rs) b += x.b.n; for (const Parked& P : parked) b += P.bytes(); return static_cast<uint64_t>(b); };
+    auto cc_used = [&]() {
+        size_t b = 0;
+        for (const Snap& x : rs) b += x.b.n;
+        for (const Parked& P : parked) b += P.bytes();
+        for (const SlotSt& S : sl) for (const Snap& x : S.rs) b += x.b.n;
+        return static_cast<uint64_t>(b);
+    };
     auto cc_log = [&](const char* what, int tokens, uint64_t bytes) {
         std::fprintf(stderr, "strata serve: conversation cache: %s %d tokens (%.0f MiB) parked=%zu bytes=%llu\n", what, tokens, bytes / 1048576.0, parked.size(), static_cast<unsigned long long>(cc_used()));
     };
@@ -427,9 +490,10 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
             parked.erase(parked.begin() + static_cast<long>(lru));
         }
         while (cc_used() + need > cc_budget && rs.size() > 2) rs.erase(rs.begin() + 1);
+        for (SlotSt& S : sl) while (cc_used() + need > cc_budget && S.rs.size() > 2) S.rs.erase(S.rs.begin() + 1);
         return cc_used() + need <= cc_budget;
     };
-    auto cc_snap = [&]() {   // a snapshot of the resident state at E.pos()
+    auto cc_snap_into = [&](std::vector<Snap>& rs) {   // a snapshot of the active context's state at E.pos() (q4dev batch: rs = that context's list)
         const int at = E.pos();
         if (!rs.empty() && rs.back().pos >= at) { std::string se; E.sync(se); }
         while (!rs.empty() && rs.back().pos >= at) rs.pop_back();
@@ -443,11 +507,13 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
         if (!E.snap_save(sn.b.p, e2)) { std::fprintf(stderr, "q4dev cache: snapshot at %d failed: %s\n", at, e2.c_str()); return; }
         rs.push_back(std::move(sn));
     };
-    // the resident conversation into a parked slot (its KV up to its last snapshot); false: not worth it / no room
-    auto cc_park = [&]() -> bool {
+    auto cc_snap = [&]() { cc_snap_into(rs); };
+    // the resident conversation into a parked slot (its KV up to its last snapshot); false: not worth it / no room.  q4dev batch: any context's (active) conversation
+    // with its snapshot list and keys; the drafter's KV only for the solo context's
+    auto cc_park_conv = [&](std::vector<Snap>& rs, const std::vector<int>& tkey, bool with_mtp) -> bool {
         if (rs.empty() || rs.back().pos < cc_min || cc_slots == 0) return false;
         const int R = rs.back().pos;
-        const size_t kvb = E.kv_bytes(R), mb = cfg.mtp ? cfg.mtp->kv_bytes(R) : 0;
+        const size_t kvb = E.kv_bytes(R), mb = with_mtp && cfg.mtp ? cfg.mtp->kv_bytes(R) : 0;
         Parked P;
         P.snaps = std::move(rs);
         rs.clear();
@@ -479,10 +545,15 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
         cc_log("parked", R, kvb + mb);
         return true;
     };
+    auto cc_park = [&]() -> bool { return cc_park_conv(rs, tkey, true); };
 
     // one request: 0 = answered (or refused with ERR), 1 = fatal (the engine exits)
     auto handle = [&](GenReq& q) -> int {
         in.stop.store(false);
+        if (NS > 0) {
+            std::string se;
+            if (!E.set_ctx(0, se)) { proto("ERR forward: %s", se.c_str()); return 1; }
+        }
         if (q.has_image) { proto("ERR image: this engine has no picture reader yet (--vision is not built)"); return 0; }
         bool bypass = false;   // the owner's Loop: loop_passes=1 = the stock single pass, loop_passes=T (or none) = the loop
         if (q.loop_passes != 0) {
@@ -515,7 +586,43 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
         if (fed > 0 && E.pos() == fed && common >= fed && fed < T0) start = fed;   // the resident state is a prefix of this prompt
         if (start > 0 && bypass != res_bypass) start = 0;
         bool cc_restored = false;
-        if (cc_on && start == 0) {
+        if (NS > 0 && cc_on) {
+            // q4dev batch: an idle slot may hold this conversation (the request ran in a slot; its next turn comes as a solo GEN): copy it into the solo context
+            int sb = 0, si = -1, own = start;
+            bool snap = false;
+            for (int t = 0; t < NS; ++t) {
+                const SlotSt& S = sl[static_cast<size_t>(t)];
+                if (S.active) continue;
+                const int com = lcp(S.tkey, qk);
+                if (S.fed > 0 && com >= S.fed && S.fed < T0 && S.fed > sb) { sb = S.fed; si = t; snap = false; }
+                for (const Snap& x : S.rs) if (x.pos <= std::min(com, T0 - 1) && x.pos <= S.fed && x.pos > sb) { sb = x.pos; si = t; snap = true; }
+            }
+            if (bypass == res_bypass) for (const Snap& x : rs) if (x.pos <= std::min(common, T0 - 1) && x.pos > own) own = x.pos;
+            for (const Parked& P : parked) { const int li = std::min(lcp(P.tok, qk), T0 - 1); for (const Snap& x : P.snaps) if (x.pos <= li && x.pos <= P.kv_pos && x.pos > own) own = x.pos; }
+            if (si >= 0 && sb > own && sb >= 32) {   // (a copy costs well under a millisecond)
+                std::string e2;
+                if (fed > 0) cc_park();   // the solo conversation aside
+                rs.clear();
+                bool ok = E.ctx_copy(si + 1, 0, e2);
+                if (ok && snap) {
+                    ok = false;
+                    int p_loaded = 0;
+                    for (const Snap& x : sl[static_cast<size_t>(si)].rs) if (x.pos == sb) { ok = E.snap_load(x.b.p, p_loaded, e2) && p_loaded == sb; break; }
+                }
+                if (ok) {
+                    start = sb;
+                    cc_restored = true;
+                    cc_snap();   // the fork point: the solo conversation's first snapshot
+                    std::fprintf(stderr, "q4dev batch: the solo request continues slot %d's conversation at %d of %d\n", si, sb, T0);
+                } else {
+                    std::fprintf(stderr, "q4dev batch: copy from slot %d failed (%s): reading the prompt from the start\n", si, e2.c_str());
+                    start = 0;
+                    fed = 0;
+                    tkey.clear();
+                }
+            }
+        }
+        if (cc_on && start == 0 && !cc_restored) {
             const int lim = std::min(common, T0 - 1);
             int bpos = 0;                                       // the best snapshot of the resident conversation inside the common prefix
             for (const Snap& x : rs) if (x.pos <= lim && x.pos > bpos) bpos = x.pos;
@@ -652,6 +759,10 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
             proto("ERR forward: %s", err.c_str());
             return 1;
         }
+        if (NS > 0 && q.geni && !E.clear_picture_rows(err)) {   // q4dev batch: no other context's prompt may meet these rows
+            proto("ERR forward: pictures: %s", err.c_str());
+            return 1;
+        }
         const double prompt_ms = (now_s() - t0) * 1000.0;
         if (cancelled) {
             proto("STAT prefetch_hit=0 h2d_mb_per_tok=0 ssd_mb_per_tok=0 decode_tps=0 prefill_tps=%.1f", (fed - start) / std::max(1e-9, prompt_ms / 1000.0));
@@ -684,7 +795,9 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
                                   [&](int t) {
                                       proto("T %d", t);
                                       if (is_eos(t)) { finish = "stop"; return false; }
-                                      if (in.stop.load()) { finish = "cancel"; return false; }
+                                      // q4dev: STOP ends the request at the round's end (the cancelled() check below), not inside it: every token the round
+                                      // committed is printed, so the state is exactly the printed stream (a promotion into a batch slot continues from it)
+                                      if (in.stop.load() && NS == 0) { finish = "cancel"; return false; }
                                       return true;
                                   },
                                   [&]() { if (in.stop.load()) { finish = "cancel"; return true; } return false; }, nullptr, end, err)) {
@@ -713,6 +826,265 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
         proto("STAT prefetch_hit=0 h2d_mb_per_tok=%.2f ssd_mb_per_tok=0 decode_tps=%.2f prefill_tps=%.1f", cfg.h2d_mb_per_tok, made > 1 ? (made - 1) / std::max(1e-9, decode_ms / 1000.0) : 0.0,
               T0 - start > 0 ? (T0 - start) / std::max(1e-9, prompt_ms / 1000.0) : 0.0);
         proto("DONE %d %d %.1f %.1f %s 0 0 %d 0 0", made, T0, prompt_ms, decode_ms, finish, start);
+        return 0;
+    };
+
+    // ---- q4dev batch slots: the end of a slot's request, one batched decode step, an admission (BGEN / BGENI)
+    auto any_active = [&]() { for (const SlotSt& S : sl) if (S.active) return true; return false; };
+    auto slot_done = [&](int s, const char* fin) {
+        SlotSt& S = sl[static_cast<size_t>(s)];
+        const double ms = (now_s() - S.t0) * 1000.0;
+        proto("BDONE %d %d %s %.1f", s, S.produced, fin, ms);
+        S.active = false;
+        if (S.tok.size() > S.tkey.size()) S.tkey.insert(S.tkey.end(), S.tok.begin() + static_cast<long>(S.tkey.size()), S.tok.end());
+        if (!g_quiet)
+            std::fprintf(stderr, "q4dev batch: slot %d done: %d tokens (%s) in %.1f s, %.1f tok/s, context %d\n", s, S.produced, fin, ms / 1000.0,
+                         S.produced > 1 ? (S.produced - 1) / std::max(1e-9, ms / 1000.0) : 0.0, S.fed);
+    };
+    std::vector<int> b_ids, b_ctx, b_slot;
+    auto step = [&]() -> int {   // every active slot's next token at its own position; 1 = fatal
+        b_ids.clear();
+        b_ctx.clear();
+        b_slot.clear();
+        for (int s = 0; s < NS; ++s) {
+            SlotSt& S = sl[static_cast<size_t>(s)];
+            if (!S.active) continue;
+            if (in.bstop[s].load()) { slot_done(s, "cancel"); continue; }
+            if (S.fed + 2 > max_ctx) { slot_done(s, "length"); continue; }
+            b_ids.push_back(S.next);
+            b_ctx.push_back(s + 1);
+            b_slot.push_back(s);
+        }
+        const int B = static_cast<int>(b_ids.size());
+        if (B == 0) return 0;
+        // q4dev: without penalties the rows come back as their 64 best logits from the card (same draws), not as B x V floats
+        bool keys = !host_sample;
+        for (int r = 0; r < B && keys; ++r) {
+            const GenReq& qq = sl[static_cast<size_t>(b_slot[static_cast<size_t>(r)])].q;
+            if (qq.has_penalty() && qq.pen_last_n != 0) keys = false;
+        }
+        if (!E.forward_rows(b_ids.data(), B, b_ctx.data(), keys ? nullptr : &lgB, err) || (keys && !E.topk_rows(B, bkeys.data(), bnf.data(), err))) {
+            proto("ERR forward: %s", err.c_str());
+            return 1;
+        }
+        for (int r = 0; r < B; ++r) {
+            const int s = b_slot[static_cast<size_t>(r)];
+            SlotSt& S = sl[static_cast<size_t>(s)];
+            S.fed += 1;
+            float* row = keys ? nullptr : lgB.data() + static_cast<size_t>(r) * V;
+            if (keys ? bnf[static_cast<size_t>(r)] != 0 : (lgB.size() < static_cast<size_t>(B) * V || !finite_row(row, V))) {   // the state is lost: the next request reads its prompt from the start
+                slot_done(s, "nonfinite");
+                S.tok.clear(); S.tkey.clear(); S.fed = 0; S.rs.clear();
+                continue;
+            }
+            int t;
+            if (keys) t = pick_keys(bkeys.data() + static_cast<size_t>(r) * kTopK, S.q, S.rng);
+            else {
+                apply_penalties(row, V, S.q, S.tok, cnt);
+                t = pick(row, V, S.q, S.rng);
+            }
+            S.tok.push_back(t);
+            S.produced += 1;
+            proto("BT %d %d", s, t);
+            if (is_eos(t)) slot_done(s, "stop");
+            else if (in.bstop[s].load()) slot_done(s, "cancel");
+            else if (S.produced >= S.limit) slot_done(s, "length");
+            else S.next = t;
+        }
+        return 0;
+    };
+    auto admit = [&](int s, GenReq& q) -> int {   // 0 = answered (or refused), 1 = fatal
+        in.stop.store(false);
+        if (s < 0 || s >= NS || sl[static_cast<size_t>(s)].active || q.max_new < 1) { proto("ERR BGEN: no such free slot (%d slots) or a bad max_new", NS); return 0; }
+        in.bstop[s].store(false);   // a BSTOP of the slot's previous request (stdin order: it came before this line)
+        SlotSt& S = sl[static_cast<size_t>(s)];
+        const int cs = s + 1;
+        if (q.has_image) { proto("ERR image: this engine takes pictures as GENI / BGENI"); return 0; }
+        const int T0 = static_cast<int>(q.ids.size());
+        if (T0 == 0) { proto("ERR empty prompt"); return 0; }
+        if (T0 >= max_ctx) { proto("ERR prompt exceeds context (%d of %d)", T0, max_ctx); return 0; }
+        bool bad_id = false;
+        for (int t : q.ids) bad_id = bad_id || t < 0 || t >= V;
+        if (bad_id) { proto("ERR token id out of range (vocab %d)", V); return 0; }
+        Pictures pics;
+        if (q.geni) {
+            const std::string pe = build_pictures(q.emb, q.ids, cfg.n_embd, q.img_keys, max_ctx, pics);
+            if (!pe.empty()) { proto("ERR %s", pe.c_str()); return 0; }
+        }
+        const std::vector<int>& qk = q.geni ? pics.key : q.ids;
+        std::mt19937_64 rng(q.seed ? q.seed : std::random_device{}());
+        const int limit = std::min(q.max_new, std::max(0, max_ctx - T0 - 1));
+        std::string e2;
+        if (!E.set_ctx(cs, e2)) { proto("ERR forward: %s", e2.c_str()); return 1; }
+
+        // ---- the longest usable prefix: this slot's own state / snapshot, another context's state or snapshot (copied here: the solo request promoted, a
+        // conversation that ran elsewhere), a parked conversation.  The server's choice of slot is only a hint.
+        enum Kind { kNone, kOwn, kOwnSnap, kCopy, kCopySnap, kParked };
+        Kind kind = kNone;
+        int best = 0, src = -1;
+        uint64_t pstamp = 0;
+        {
+            const int com = lcp(S.tkey, qk);
+            if (S.fed > 0 && com >= S.fed && S.fed < T0) { best = S.fed; kind = kOwn; }
+            for (const Snap& x : S.rs) if (x.pos <= std::min(com, T0 - 1) && x.pos <= S.fed && x.pos > best) { best = x.pos; kind = kOwnSnap; }
+        }
+        auto consider = [&](int k, const std::vector<int>& keys, int kfed, const std::vector<Snap>& R) {
+            const int com = lcp(keys, qk);
+            if (kfed > 0 && com >= kfed && kfed < T0 && kfed > best) { best = kfed; kind = kCopy; src = k; }
+            for (const Snap& x : R) if (x.pos <= std::min(com, T0 - 1) && x.pos <= kfed && x.pos > best) { best = x.pos; kind = kCopySnap; src = k; }
+        };
+        consider(0, tkey, fed, rs);
+        for (int t = 0; t < NS; ++t) if (t != s && !sl[static_cast<size_t>(t)].active) consider(t + 1, sl[static_cast<size_t>(t)].tkey, sl[static_cast<size_t>(t)].fed, sl[static_cast<size_t>(t)].rs);
+        if (cc_on)
+            for (const Parked& P : parked) {
+                const int li = std::min(lcp(P.tok, qk), T0 - 1);
+                for (const Snap& x : P.snaps) if (x.pos <= li && x.pos <= P.kv_pos && x.pos > best) { best = x.pos; kind = kParked; pstamp = P.stamp; }
+            }
+        if (best < 16) { kind = kNone; best = 0; }
+        // the slot's own conversation goes aside when something else replaces it (parking may thin snapshot lists: the source is looked up again below)
+        if (kind != kOwn && kind != kOwnSnap && cc_on && S.fed > 0) {
+            const uint64_t kKeep = ~0ull - 1;
+            for (Parked& P : parked) if (kind == kParked && P.stamp == pstamp) P.stamp = kKeep;
+            cc_park_conv(S.rs, S.tkey, false);
+            S.rs.clear();
+            if (kind == kParked) {
+                bool found = false;
+                for (Parked& P : parked) if (P.stamp == kKeep) { P.stamp = pstamp = ++cc_tick; found = true; }
+                if (!found) { kind = kNone; best = 0; }
+            }
+        }
+        auto find_snap = [](const std::vector<Snap>& R, int pos) -> const Snap* { for (const Snap& x : R) if (x.pos == pos) return &x; return nullptr; };
+        int start = 0;
+        bool ok = true;
+        int p_loaded = 0;
+        switch (kind) {
+        case kOwn: start = best; break;
+        case kOwnSnap: {
+            const Snap* x = find_snap(S.rs, best);
+            ok = x && E.snap_load(x->b.p, p_loaded, e2) && p_loaded == best;
+            if (ok) { start = best; while (!S.rs.empty() && S.rs.back().pos > best) S.rs.pop_back(); }
+            break;
+        }
+        case kCopy:
+            ok = E.ctx_copy(src, cs, e2);
+            if (ok) start = best;
+            break;
+        case kCopySnap: {
+            const Snap* x = find_snap(src == 0 ? rs : sl[static_cast<size_t>(src - 1)].rs, best);
+            ok = x && E.ctx_copy(src, cs, e2) && E.snap_load(x->b.p, p_loaded, e2) && p_loaded == best;
+            if (ok) start = best;
+            break;
+        }
+        case kParked: {
+            Parked* P = nullptr;
+            for (Parked& x : parked) if (x.stamp == pstamp) P = &x;
+            const Snap* x = P ? find_snap(P->snaps, best) : nullptr;
+            ok = x && E.kv_load(P->kv_pos, P->kv.p, e2) && E.snap_load(x->b.p, p_loaded, e2) && p_loaded == best;
+            if (ok) { start = best; P->stamp = ++cc_tick; }
+            break;
+        }
+        default: break;
+        }
+        if (!ok) { std::fprintf(stderr, "q4dev batch: slot %d: prefix source failed (%s): reading the prompt from the start\n", s, e2.c_str()); start = 0; }
+        if (start == 0) { E.reset(); S.rs.clear(); }
+        else if (kind != kOwn && kind != kOwnSnap) S.rs.clear();
+        S.fed = start;
+        S.tok.assign(q.ids.begin(), q.ids.end());
+        S.tkey.assign(qk.begin(), qk.end());
+        const bool cc_take = cc_on && !g_quiet && T0 - 1 >= cc_min;
+        if (cc_take && start >= cc_min && S.rs.empty()) cc_snap_into(S.rs);   // the fork point
+        if (!g_quiet && start > 0)
+            std::fprintf(stderr, "q4dev batch: slot %d: %s at %d of %d\n", s, kind == kOwn ? "continues its conversation" : kind == kOwnSnap ? "back to its snapshot" : kind == kParked ? "parked conversation" : src == 0 ? "copied the solo context" : "copied another slot", start, T0);
+        if (q.geni || S.pics) {   // this context's positions (and the picture rows for its prompt)
+            std::string pe;
+            if (!(q.geni ? E.set_pictures(pics.rows.data(), pics.rows.size() / static_cast<size_t>(cfg.n_embd), pics.cell_row, pics.mrope.data(), max_ctx, pe)
+                         : E.set_pictures(nullptr, 0, {}, nullptr, 0, pe))) {
+                proto("ERR forward: pictures: %s", pe.c_str());
+                return 1;
+            }
+            S.pics = q.geni;
+        }
+        if (start > 0) proto("RESUME %d", start);
+
+        // ---- the prompt, in chunks; the other slots decode between them (a share of the chunk's time)
+        const double t0 = now_s();
+        int done = start;
+        bool cancelled = false;
+        lg.clear();
+        auto next_n = [&](int d) {
+            int n = std::min(cfg.chunk, T0 - d);
+            if (cc_take) {
+                if (d < T0 - 1 && d + n > T0 - 1) n = T0 - 1 - d;
+                const int nb = (d / cc_every + 1) * cc_every;
+                if (nb < T0 - 1 && d + n > nb) n = nb - d;
+            }
+            return n;
+        };
+        double tl = now_s();
+        while (done < T0) {
+            const int n = next_n(done);
+            const bool last = done + n >= T0;
+            if (!last) E.hint_next(q.ids.data() + done + n, next_n(done + n));
+            if (!E.forward(q.ids.data() + done, n, last ? 1 : 0, last ? &lg : nullptr, err)) { proto("ERR forward: %s", err.c_str()); return 1; }
+            done += n;
+            S.fed = done;
+            if (cc_take && !last && done >= cc_min && (done == T0 - 1 || done % cc_every == 0)) cc_snap_into(S.rs);
+            if (!last && any_active()) {
+                if (!E.sync(err)) { proto("ERR forward: %s", err.c_str()); return 1; }
+                const double budget = dshare * (now_s() - tl), ts = now_s();
+                do { if (step() != 0) return 1; } while (any_active() && now_s() - ts < budget);
+                tl = now_s();
+            }
+            const double ms = (now_s() - t0) * 1000.0;
+            proto("PP %d %d %.0f %.1f", done, T0, ms, (done - start) / std::max(1e-9, ms / 1000.0));
+            if (!last && in.stop.load()) { cancelled = true; break; }
+        }
+        if (!E.sync(err)) { proto("ERR forward: %s", err.c_str()); return 1; }
+        if (q.geni && !E.clear_picture_rows(err)) { proto("ERR forward: pictures: %s", err.c_str()); return 1; }
+        const double prompt_ms = (now_s() - t0) * 1000.0;
+        if (cancelled) {
+            proto("STAT prefetch_hit=0 h2d_mb_per_tok=0 ssd_mb_per_tok=0 decode_tps=0 prefill_tps=%.1f", (S.fed - start) / std::max(1e-9, prompt_ms / 1000.0));
+            proto("DONE 0 %d %.1f 0.0 cancel 0 0 %d 0 0", T0, prompt_ms, start);
+            S.tok.resize(static_cast<size_t>(S.fed));
+            S.tkey.resize(static_cast<size_t>(S.fed));
+            proto("BADM %d 0", s);
+            return 0;
+        }
+        // ---- the admission token (control lines); the slot goes on when the request does
+        const char* finish = "length";
+        int made = 0;
+        bool cont = false;
+        if (limit >= 1) {
+            if (lg.size() < static_cast<size_t>(V) || !finite_row(lg.data(), V)) finish = "nonfinite";
+            else {
+                apply_penalties(lg.data(), V, q, S.tok, cnt);
+                const int x = pick(lg.data(), V, q, rng);
+                S.tok.push_back(x);
+                made = 1;
+                proto("T %d", x);
+                if (is_eos(x)) finish = "stop";
+                else if (in.stop.load()) finish = "cancel";
+                else if (limit > 1) { cont = true; S.next = x; }
+            }
+        }
+        proto("STAT prefetch_hit=0 h2d_mb_per_tok=%.2f ssd_mb_per_tok=0 decode_tps=0 prefill_tps=%.1f", cfg.h2d_mb_per_tok, T0 - start > 0 ? (T0 - start) / std::max(1e-9, prompt_ms / 1000.0) : 0.0);
+        proto("DONE %d %d %.1f 0.0 %s 0 0 %d 0 0", made, T0, prompt_ms, finish, start);
+        if (cont) {
+            S.active = true;
+            S.produced = 1;
+            S.limit = limit;
+            S.q = std::move(q);
+            S.q.ids.clear();
+            S.q.ids.shrink_to_fit();
+            S.q.emb.clear();
+            S.rng = rng;
+            S.t0 = now_s();
+        } else if (std::string(finish) == "nonfinite") {
+            S.tok.clear(); S.tkey.clear(); S.fed = 0; S.rs.clear();
+        } else if (S.tok.size() > S.tkey.size()) {
+            S.tkey.insert(S.tkey.end(), S.tok.begin() + static_cast<long>(S.tkey.size()), S.tok.end());
+        }
+        proto("BADM %d %d", s, cont ? 1 : 0);
         return 0;
     };
 
@@ -754,16 +1126,91 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
         if (rc != 0) { proto("ERR warm-up: %s", err.c_str()); return 1; }
         std::fprintf(stderr, "q4dev: warm-up %.1f s\n", now_s() - tw);
     }
+    if (NS > 0 && !std::getenv("STRATA_Q4_NO_WARMUP")) {
+        // q4dev batch: every slot admitted and stepped with 1..N rows (the rows path's workspaces exist before the card is filled), then all empty again
+        const double tw = now_s();
+        g_quiet = true;
+        std::mt19937_64 wr(777);
+        int rc = 0;
+        for (int s = 0; s < NS && rc == 0; ++s) {
+            GenReq q;
+            q.max_new = 8;
+            q.ids.resize(40);
+            for (int& x : q.ids) x = 1000 + static_cast<int>(wr() % 90000);
+            rc = admit(s, q);
+            for (int k = 0; k < 2 && rc == 0; ++k) rc = step();
+        }
+        while (rc == 0 && any_active()) rc = step();
+        // every set of slots: its first step eagerly, the second captures its graph, the third launches it
+        int nsets = 0;
+        for (int mask = 1; rc == 0 && mask < (1 << NS); ++mask) {
+            std::vector<int> wi, wc;
+            for (int s = 0; s < NS; ++s) if (mask >> s & 1) { wc.push_back(s + 1); wi.push_back(1000 + static_cast<int>(wr() % 90000)); }
+            for (int k = 0; k < 3 && rc == 0; ++k)
+                if (!E.forward_rows(wi.data(), static_cast<int>(wi.size()), wc.data(), &lgB, err)) rc = 1;
+            ++nsets;
+        }
+        if (rc == 0) std::fprintf(stderr, "q4dev: batch graphs for %d slot sets\n", nsets);
+        g_quiet = false;
+        std::string we;
+        for (int s = 0; s < NS && rc == 0; ++s) {
+            if (!E.set_ctx(s + 1, we)) { rc = 1; break; }
+            E.reset();
+            sl[static_cast<size_t>(s)] = SlotSt();
+        }
+        if (rc == 0 && !E.set_ctx(0, we)) rc = 1;
+        parked.clear();
+        if (rc != 0) { proto("ERR warm-up (batch): %s %s", err.c_str(), we.c_str()); return 1; }
+        std::fprintf(stderr, "q4dev: batch warm-up (%d slots) %.1f s\n", NS, now_s() - tw);
+    }
     if (cfg.after_warmup) cfg.after_warmup();
     if (cc_on) std::fprintf(stderr, "q4dev cache: on: %.0f MiB of pinned RAM, a snapshot every %d tokens and at each prompt's end, %d parked conversations, from %d tokens\n", cc_budget / 1048576.0, cc_every, cc_slots, cc_min);
 
-    proto("INFO engine=strata-q4-lite-serve-0 arch=qwen4exp_q4_lite backend=cuda model=%s layers=%d vocab=%d chunk=%d session_reuse=1 tier=%s vram_ranks=%d host_ranks=%d spec=%s images=1 loop=%d%s%s",
+    const std::string binfo = NS > 0 ? " batch_slots=" + std::to_string(NS) : "";
+    proto("INFO engine=strata-q4-lite-serve-0 arch=qwen4exp_q4_lite backend=cuda model=%s layers=%d vocab=%d chunk=%d session_reuse=1 tier=%s vram_ranks=%d host_ranks=%d spec=%s images=1 loop=%d%s%s%s",
           cfg.model_base.c_str(), cfg.layers, V, cfg.chunk, cfg.tier.c_str(), cfg.vram_ranks, cfg.host_ranks, cfg.mtp ? "mtp" : "off", cfg.loop_passes >= 2 ? 1 : 0,
-          cfg.loop_passes >= 2 ? (" loop_passes=" + std::to_string(cfg.loop_passes)).c_str() : "", cfg.extra_info.c_str());
+          cfg.loop_passes >= 2 ? (" loop_passes=" + std::to_string(cfg.loop_passes)).c_str() : "", cfg.extra_info.c_str(), binfo.c_str());
     proto("READY %d stop", max_ctx);
 
     in.start();
     std::string line;
+    if (NS > 0) {
+        // q4dev batch: one batched step whenever a slot is active and no command waits; commands in stdin order (STOP / BSTOP are flags set by the reader thread)
+        while (true) {
+            bool eof = false;
+            if (any_active()) {
+                if (!in.try_next(line, eof)) {
+                    if (eof) break;
+                    if (step() != 0) return 1;
+                    continue;
+                }
+            } else if (!in.next(line)) break;
+            if (line == "QUIT") break;
+            if (line.empty()) continue;
+            if (line.compare(0, 5, "BGEN ") == 0 || line.compare(0, 6, "BGENI ") == 0) {   // BGEN[I] <slot> rest = GEN[I] rest in that slot
+                const size_t a = line.find(' '), b = a == std::string::npos ? a : line.find(' ', a + 1);
+                GenReq q;
+                std::string perr;
+                if (b == std::string::npos || !parse_gen(line.substr(1, a - 1) + line.substr(b), q, perr)) {
+                    in.stop.store(false);
+                    proto("ERR %s", perr.empty() ? "bad BGEN line" : perr.c_str());
+                    continue;
+                }
+                if (admit(std::atoi(line.c_str() + a + 1), q) != 0) return 1;
+                continue;
+            }
+            if (line.compare(0, 4, "GEN ") == 0 || line.compare(0, 5, "GENI ") == 0) {
+                GenReq q;
+                std::string perr;
+                if (!parse_gen(line, q, perr)) { proto("ERR %s", perr.c_str()); continue; }
+                if (handle(q) != 0) return 1;
+                continue;
+            }
+            if (line.compare(0, 4, "VRAM") == 0) { proto("ERR VRAM: not supported by this engine"); continue; }
+            std::fprintf(stderr, "q4dev batch: ignored: %.60s\n", line.c_str());   // BYIELD, BCO (not advertised) and anything newer: never an ERR between exchanges
+        }
+        return 0;
+    }
     while (in.next(line)) {
         if (line == "QUIT") break;
         if (line.empty()) continue;

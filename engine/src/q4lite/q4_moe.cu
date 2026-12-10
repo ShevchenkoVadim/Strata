@@ -3,6 +3,7 @@
 // lane sums are added by the xor butterfly 16, 8, 4, 2, 1.  RB rows are decoded and dotted together (more loads in flight) and NT tokens share one decode of the weights.
 #include "q4_moe.hpp"
 #include "q4_prefill.hpp"
+#include "ling32_kernels.hpp"
 
 #include <cuda_fp16.h>
 
@@ -519,9 +520,31 @@ __device__ __forceinline__ const uint8_t* tc_stage_row(const uint8_t* stage, con
     return stage + r * TcStage<C>::kNw * 4 + (ua & 3);
 }
 #endif   // !STRATA_USE_HIP
+#if !defined(STRATA_USE_HIP)
+// q4dev: the MODE 8 weight stage: each row's superblock copied as the 16-byte aligned span that covers it (16-byte cp.async, the bytes past the superblock's end
+// zero-filled, never read from global memory), row stride kRw (16-byte multiple, = 4 words mod 8: the two decode lanes of a row and the 16 rows of a warp spread over the banks)
+template <int C>
+struct TcStage16 {
+    static constexpr int kB = sb_bytes(C);
+    static constexpr int kNc = (kB + 15 + 15) / 16;
+    static constexpr int kRw = kNc * 16 + (((kNc * 4) % 8) == 0 && C != 8 ? 16 : 0);   // S8: no pad (49.8 KB at TN 32: two tiles per SM)
+    static constexpr int kBytes = 64 * kRw;
+};
+#endif
 constexpr int tc_nterms(int mode) { return (mode & 4) ? 1 : (mode & 1) ? 3 : 2; }
+// q4dev MODE 8 (sm_80+): int8 tensor cores.  Weights are int8 integers already (the same values decode8_int makes as fp16); each activation group is scaled by a power of two to
+// a maximum in [64, 128) and split into 3 int8 terms a1 + a2 / 128 + a3 / 16384 (error <= 2^-14 of the scaled unit, ~2^-20 of the group maximum); the group sums are exact int32,
+// combined in fp32.  3 int8 m16n8k32 MMAs per k32 = 0.75 of one fp16 k16 MMA's issue time, vs 2 for the 2-term fp16 split (GeForce Ampere: int8 4x fp16 with fp32 accumulation).
+constexpr int kI8Ld = 80;   // bytes per row of the int8 tiles (64 used): 16-byte aligned rows, conflict-free ldmatrix
 template <int C>
 constexpr size_t tc_smem_bytes(int mode, int tn, size_t vx) {
+#if !defined(STRATA_USE_HIP)
+    if (mode == 8 || mode == 9) {
+        const size_t b = 2 * TcStage16<C>::kBytes + static_cast<size_t>(kTcM) * kI8Ld + 3 * static_cast<size_t>(tn) * kI8Ld + ((C == 1 || C == 7) ? 2048 : 0) + tn * 4 + vx;
+        const size_t cb = static_cast<size_t>(tn) * kTcCl * 4;
+        return b > cb ? b : cb;
+    }
+#endif
 #if defined(STRATA_USE_HIP)
     // HIP: no staging buffers (plain loads from global memory); the epilogue tile Cb aliases the start of the area and is at most TN * kTcCl * 4 = 17.4 KiB
     return kTcM * kTcLd * 2 + static_cast<size_t>(tc_nterms(mode)) * tn * kTcLd * 2 + ((C == 1 || C == 7) ? 2048 : 0) + tn * 4 + vx;
@@ -540,6 +563,23 @@ __global__ void __launch_bounds__(256) k_split_act(const float* __restrict__ x, 
     float am = fmaxf(fabsf(v.x), fabsf(v.y));
 #pragma unroll
     for (int off = 16; off >= 1; off >>= 1) am = fmaxf(am, __shfl_xor_sync(kFull, am, off));
+    if constexpr (MODE == 8) {   // q4dev: 3 int8 terms (xh = a1, xm = a2, xl = a3, as int8), the group maximum scaled to [64, 128)
+        int e = static_cast<int>((__float_as_uint(am) >> 23) & 255u) - 127;
+        e = max(e, -100);
+        const float sc8 = __uint_as_float(static_cast<unsigned>(127 + 6 - e) << 23);
+        float r0 = v.x * sc8, r1 = v.y * sc8;
+        int8_t* dst[3] = {reinterpret_cast<int8_t*>(xh), reinterpret_cast<int8_t*>(xm), reinterpret_cast<int8_t*>(xl)};
+#pragma unroll
+        for (int t = 0; t < 3; ++t) {
+            const float a0 = fminf(rintf(r0), 127.0f), a1 = fminf(rintf(r1), 127.0f);
+            r0 = (r0 - a0) * 128.0f;
+            r1 = (r1 - a1) * 128.0f;
+            const unsigned u = (static_cast<unsigned>(static_cast<int>(a0)) & 0xFFu) | ((static_cast<unsigned>(static_cast<int>(a1)) & 0xFFu) << 8);
+            *reinterpret_cast<uint16_t*>(dst[t] + gi * 64 + lane * 2) = static_cast<uint16_t>(u);
+        }
+        if (lane == 0) isc_out[gi] = __uint_as_float(static_cast<unsigned>(127 + e - 6) << 23);
+        return;
+    }
     float sc, isc;
     dk::group_pow2(am, sc, isc);
     uint2 hi, mid, lo;
@@ -688,9 +728,484 @@ __device__ __forceinline__ void tc_body(uint8_t* smem, const uint8_t* wbase, int
     }
 }
 #else
+__device__ __forceinline__ void mma_s8_16832(int (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                 : "+r"(c[0]), "+r"(c[1]), "+r"(c[2]), "+r"(c[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#endif
+}
+// 8 weights (the two words of unpack8) -> 8 int8 integers: the signed codes are int8 already, the unsigned ones become 2 b - (2^bits - 1) (the doubled q of decode8_int)
+template <int C>
+__device__ __forceinline__ uint2 decode8_i8(uint32_t w0, uint32_t w1) {
+    if constexpr (code_signed(C)) {
+        return make_uint2(w0, w1);
+    } else {
+        constexpr uint32_t c = (C == 2 ? 3u : C == 3 ? 7u : C == 4 ? 15u : C == 5 ? 31u : 63u) * 0x01010101u;
+        return make_uint2(__vsub4(w0 << 1, c), __vsub4(w1 << 1, c));
+    }
+}
+
+// q4dev: decode8_i8(unpack8(...)) for the codes 4, 5, 6, 8 with word loads (blk: a 2-byte aligned superblock in shared memory) and carry-free byte arithmetic, the same 8 int8 values:
+// u -> 2u - c as ((2u + 128 - c) ^ 0x80) per byte (no __vsub4, which Ampere emulates); the S5 / S6 high bit planes spread into bit 4 / bits 4-5 of each byte.
+__device__ __forceinline__ uint32_t lds_u32_at(const uint8_t* p) {   // 4 bytes at a 2-byte aligned shared-memory address (aligned by pointer arithmetic: the compiler keeps LDS)
+    const uint32_t mis = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p)) & 3u;
+    const uint32_t* w = reinterpret_cast<const uint32_t*>(p - mis);
+    return __funnelshift_r(w[0], w[1], mis * 8u);
+}
+template <int C>
+__device__ __forceinline__ uint2 unpack8_i8(const uint8_t* blk, int unit, const uint32_t* tab) {
+    if constexpr (C == 8) {
+        const uint8_t* p = blk + 6 + 8 * unit;
+        const uint32_t mis = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p)) & 3u;
+        const uint32_t* w = reinterpret_cast<const uint32_t*>(p - mis);
+        const uint32_t sh = mis * 8u;
+        const uint32_t w0 = w[0], w1 = w[1], w2 = w[2];
+        return make_uint2(__funnelshift_r(w0, w1, sh), __funnelshift_r(w1, w2, sh));
+    } else if constexpr (C == 4 || C == 5 || C == 6) {
+        const uint32_t x = lds_u32_at(blk + 6 + 4 * unit);
+        const uint32_t lo = x & 0x0F0F0F0Fu, hi = (x >> 4) & 0x0F0F0F0Fu;
+        uint32_t a = __byte_perm(lo, hi, 0x5140), b = __byte_perm(lo, hi, 0x7362);
+        if constexpr (C == 5) {
+            const uint32_t hb = blk[6 + 128 + unit];
+            a |= (((hb & 15u) * 0x00204081u) & 0x01010101u) << 4;
+            b |= (((hb >> 4) * 0x00204081u) & 0x01010101u) << 4;
+        } else if constexpr (C == 6) {
+            const uint32_t h = ld16(blk + 6 + 128 + 2 * unit);
+            uint32_t t0 = h & 0xFFu, t1 = h >> 8;
+            t0 |= t0 << 12;
+            t1 |= t1 << 12;
+            a |= ((t0 | (t0 << 6)) & 0x03030303u) << 4;
+            b |= ((t1 | (t1 << 6)) & 0x03030303u) << 4;
+        }
+        constexpr uint32_t k = (128u - (C == 4 ? 15u : C == 5 ? 31u : 63u)) * 0x01010101u;
+        return make_uint2(((a << 1) + k) ^ 0x80808080u, ((b << 1) + k) ^ 0x80808080u);
+    } else {
+        uint32_t w0, w1;
+        unpack8<C>(blk, unit, tab, w0, w1);
+        return decode8_i8<C>(w0, w1);
+    }
+}
+
+// q4dev MODE 8: the tile of tc_body (same staging, rows, tokens, group scales and epilogue) on int8 tensor cores; x1 / x2 / x3 = the int8 terms of k_split_act<8>
+__device__ __forceinline__ void cp_async16z(void* dst, const void* src, int n) {
+    const unsigned a = static_cast<unsigned>(__cvta_generic_to_shared(dst));
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(a), "l"(src), "r"(n));
+}
+
+template <int C, bool DN, int TN, int NTERM = 3>
+__device__ __forceinline__ void tc_body_i8(uint8_t* smem, const uint8_t* wbase, int rows, int K, int sb0, int sb1, const int* pairs, int tok0, int nt, int top_k, const int8_t* __restrict__ x1,
+                                           const int8_t* __restrict__ x2, const int8_t* __restrict__ x3, const float* __restrict__ xs, float* __restrict__ out, int out_stride,
+                                           const uint32_t* __restrict__ e8p) {
+    constexpr int SB = TcStage16<C>::kBytes, NQ = TN / 16, BSB = TcStage16<C>::kB, NC = TcStage16<C>::kNc, RW = TcStage16<C>::kRw;
+    auto pair_of = [&](int tk) { return pairs ? pairs[tk] : tok0 + tk; };
+    int8_t* Wi = reinterpret_cast<int8_t*>(smem + 2 * SB);
+    int8_t* X1 = Wi + kTcM * kI8Ld;
+    int8_t* X2 = X1 + TN * kI8Ld;
+    int8_t* X3 = X2 + TN * kI8Ld;
+    uint32_t* s_tab = reinterpret_cast<uint32_t*>(X3 + TN * kI8Ld);
+    float* Sx = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(s_tab) + ((C == 1 || C == 7) ? 2048 : 0));
+    float* Cb = reinterpret_cast<float*>(smem);
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int row0 = blockIdx.x * kTcM;
+    const int nsb = K >> 8, ngr = K >> 6;
+    const int wr = tid >> 1, half_ = (tid & 1) * 32;
+    const bool row_ok = row0 + wr < rows;
+    const int grow = row_ok ? row0 + wr : row0;
+    const int gq = lane >> 2, tq = lane & 3;
+    const int rA = warp * 16 + gq, rB = rA + 8;
+    const bool okA = row0 + rA < rows, okB = row0 + rB < rows;
+    const int xc8 = (tid & 7) * 8, xr0 = tid >> 3;   // 8 bytes of the 64 of a group row
+    int xrow[NQ];
+#pragma unroll
+    for (int q = 0; q < NQ; ++q) {
+        const int tk = xr0 + 16 * q;
+        xrow[q] = tk < nt ? (DN ? pair_of(tk) : pair_of(tk) / top_k) : -1;
+    }
+    const int sxrow = tid < nt ? (DN ? pair_of(tid) : pair_of(tid) / top_k) : -1;
+    fill_tab<C>(s_tab, e8p, tid, 128);
+    float tot[TN / 8][4];
+#pragma unroll
+    for (int jj = 0; jj < TN / 8; ++jj) tot[jj][0] = tot[jj][1] = tot[jj][2] = tot[jj][3] = 0.0f;
+    uint2 r1[NQ], r2[NQ], r3[NQ];
+    float rs = 1.0f;
+    auto fetch_x = [&](int gi) {
+#pragma unroll
+        for (int q = 0; q < NQ; ++q) {
+            if (xrow[q] >= 0) {
+                const size_t o = static_cast<size_t>(xrow[q]) * K + static_cast<size_t>(gi) * 64 + xc8;
+                r1[q] = *reinterpret_cast<const uint2*>(x1 + o);
+                r2[q] = *reinterpret_cast<const uint2*>(x2 + o);
+                r3[q] = *reinterpret_cast<const uint2*>(x3 + o);
+            }
+        }
+        if (tid < TN) rs = sxrow >= 0 ? xs[static_cast<size_t>(sxrow) * ngr + gi] : 1.0f;
+    };
+    auto store_x = [&]() {
+#pragma unroll
+        for (int q = 0; q < NQ; ++q) {
+            if (xrow[q] >= 0) {
+                const int tk = xr0 + 16 * q;
+                *reinterpret_cast<uint2*>(X1 + tk * kI8Ld + xc8) = r1[q];
+                *reinterpret_cast<uint2*>(X2 + tk * kI8Ld + xc8) = r2[q];
+                *reinterpret_cast<uint2*>(X3 + tk * kI8Ld + xc8) = r3[q];
+            }
+        }
+        if (tid < TN) Sx[tid] = rs;
+    };
+    // the thread's staging row = its decode row wr (two threads per row, alternate 16-byte chunks); row pointers once, per-superblock offsets in 32 bits
+    const size_t rowbytes = static_cast<size_t>(nsb) * BSB;
+    const uint8_t* rowp = wbase + static_cast<size_t>(grow) * rowbytes;
+    const uint32_t wlo = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(wbase));
+    const uint32_t loA = wlo + static_cast<uint32_t>((row0 + rA < rows ? row0 + rA : row0) * rowbytes), loB = wlo + static_cast<uint32_t>((row0 + rB < rows ? row0 + rB : row0) * rowbytes);
+    const uint32_t loW = wlo + static_cast<uint32_t>(grow * rowbytes);
+    auto issue = [&](int sb, int buf) {
+        const uintptr_t a = reinterpret_cast<uintptr_t>(rowp) + static_cast<uintptr_t>(sb) * BSB;
+        const uintptr_t a16 = a & ~static_cast<uintptr_t>(15), end = a + BSB;
+        uint8_t* dst = smem + buf * SB + wr * RW;
+#pragma unroll
+        for (int c = (tid & 1); c < NC; c += 2) {
+            const uintptr_t cs = a16 + 16u * c;
+            const int n = cs >= end ? 0 : (end - cs >= 16 ? 16 : static_cast<int>(end - cs));
+            if (n > 0) cp_async16z(dst + 16 * c, reinterpret_cast<const void*>(cs), n);
+        }
+    };
+    issue(sb0, 0);
+    dk::cp_async_commit();
+    fetch_x(sb0 * 4);
+    store_x();
+    for (int sb = sb0; sb < sb1; ++sb) {
+        if (sb + 1 < sb1) {
+            issue(sb + 1, (sb - sb0 + 1) & 1);
+            dk::cp_async_commit();
+            dk::cp_async_wait<1>();
+        } else {
+            dk::cp_async_wait<0>();
+        }
+        __syncthreads();
+        const uint8_t* cur = smem + ((sb - sb0) & 1) * SB;
+        const uint32_t sbo = static_cast<uint32_t>(sb) * BSB;
+        const uint8_t* blk = cur + wr * RW + ((loW + sbo) & 15u);
+        const uint8_t* blkA = cur + rA * RW + ((loA + sbo) & 15u);
+        const uint8_t* blkB = cur + rB * RW + ((loB + sbo) & 15u);
+        const float DhA = __half2float(__ushort_as_half(static_cast<unsigned short>(ld16(blkA)))), DhB = __half2float(__ushort_as_half(static_cast<unsigned short>(ld16(blkB))));
+        constexpr float kHalfScale = code_signed(C) ? 1.0f : 0.5f;
+#pragma unroll 1
+        for (int g = 0; g < 4; ++g) {
+            const int gi = sb * 4 + g;
+            if (gi + 1 < sb1 * 4) fetch_x(gi + 1);
+            uint2* wd = reinterpret_cast<uint2*>(Wi + wr * kI8Ld + half_);
+#pragma unroll
+            for (int c = 0; c < 4; ++c) wd[c] = unpack8_i8<C>(blk, g * 8 + (tid & 1) * 4 + c, s_tab);
+            __syncthreads();
+            uint32_t a[2][4];
+#pragma unroll
+            for (int kk = 0; kk < 2; ++kk) dk::ldsm_x4(a[kk], Wi + (warp * 16 + ((lane >> 3) & 1) * 8 + (lane & 7)) * kI8Ld + kk * 32 + (lane >> 4) * 16);
+            // q4dev: the group sums of the int8 terms in int32: hi = a1 . w; lo = (a2 . w) * 128 + a3 . w (exact: |a . w| <= 64 * 127 * 128 < 2^20, * 128 < 2^27), then
+            // cg = hi + lo / 16384 (3 terms) or (hi * 128 + a2 . w) / 128 (MODE 9, 2 terms: one int32 set).  Each term's MMAs: 2 k32 steps x the token tiles present.
+            float cg[TN / 8][4];
+            auto mma_term = [&](int (&acc)[TN / 8][4], const int8_t* Xt) {
+#pragma unroll
+                for (int kk = 0; kk < 2; ++kk) {
+#pragma unroll
+                    for (int q = 0; q < NQ; ++q) {
+                        if (q * 16 < nt) {
+                            uint32_t b[4];
+                            dk::ldsm_x4(b, Xt + (q * 16 + ((lane >> 4) & 1) * 8 + (lane & 7)) * kI8Ld + kk * 32 + ((lane >> 3) & 1) * 16);
+                            mma_s8_16832(acc[2 * q], a[kk], b[0], b[1]);
+                            mma_s8_16832(acc[2 * q + 1], a[kk], b[2], b[3]);
+                        }
+                    }
+                }
+            };
+            auto shl7 = [&](int (&acc)[TN / 8][4]) {
+#pragma unroll
+                for (int jj = 0; jj < TN / 8; ++jj)
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) acc[jj][i] <<= 7;
+            };
+            int hi[TN / 8][4];
+#pragma unroll
+            for (int jj = 0; jj < TN / 8; ++jj) hi[jj][0] = hi[jj][1] = hi[jj][2] = hi[jj][3] = 0;
+            mma_term(hi, X1);
+            if constexpr (NTERM == 2) {
+                shl7(hi);
+                mma_term(hi, X2);
+#pragma unroll
+                for (int jj = 0; jj < TN / 8; ++jj)
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) cg[jj][i] = static_cast<float>(hi[jj][i]) * (1.0f / 128.0f);
+            } else {
+                int lo[TN / 8][4];
+#pragma unroll
+                for (int jj = 0; jj < TN / 8; ++jj) lo[jj][0] = lo[jj][1] = lo[jj][2] = lo[jj][3] = 0;
+                mma_term(lo, X2);
+                shl7(lo);
+                mma_term(lo, X3);
+#pragma unroll
+                for (int jj = 0; jj < TN / 8; ++jj)
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) cg[jj][i] = fmaf(static_cast<float>(lo[jj][i]), 1.0f / 16384.0f, static_cast<float>(hi[jj][i]));
+            }
+            const float effA = okA ? DhA * div255(blkA[2 + g]) * kHalfScale : 0.0f, effB = okB ? DhB * div255(blkB[2 + g]) * kHalfScale : 0.0f;   // q4dev: div255 = u / 255.0f, no IEEE division
+#pragma unroll
+            for (int jj = 0; jj < TN / 8; ++jj) {
+                const float c0 = Sx[jj * 8 + 2 * tq], c1 = Sx[jj * 8 + 2 * tq + 1];
+                tot[jj][0] += (effA * c0) * cg[jj][0];
+                tot[jj][1] += (effA * c1) * cg[jj][1];
+                tot[jj][2] += (effB * c0) * cg[jj][2];
+                tot[jj][3] += (effB * c1) * cg[jj][3];
+            }
+            __syncthreads();
+            if (gi + 1 < sb1 * 4) store_x();
+        }
+    }
+#pragma unroll
+    for (int jj = 0; jj < TN / 8; ++jj) {
+        Cb[(jj * 8 + 2 * tq) * kTcCl + rA] = tot[jj][0];
+        Cb[(jj * 8 + 2 * tq + 1) * kTcCl + rA] = tot[jj][1];
+        Cb[(jj * 8 + 2 * tq) * kTcCl + rB] = tot[jj][2];
+        Cb[(jj * 8 + 2 * tq + 1) * kTcCl + rB] = tot[jj][3];
+    }
+    __syncthreads();
+    for (int i = tid; i < TN * kTcM; i += 128) {
+        const int c = i / kTcM, r = i % kTcM;
+        if (c < nt && row0 + r < rows) out[static_cast<size_t>(pair_of(c)) * out_stride + row0 + r] = Cb[c * kTcCl + r];
+    }
+}
+
+// q4dev: tc_body_i8 for 256 threads (8 warps): warp w takes the 16-row slice w & 3 and the token half w >> 2 (half of the tile's n8 tiles); the decode, the staging and the
+// activation loads are spread over all 256 threads (2 units / 16-byte chunks per thread).  Same staging, int8 terms, group combine and epilogue as tc_body_i8; twice the warps per
+// tile for the same shared memory (the 4-warp tile ran 8 warps per SM, latency bound).
+__device__ __forceinline__ void ldsm_x2(uint32_t& r0, uint32_t& r1, const void* p) {
+    const unsigned a = static_cast<unsigned>(__cvta_generic_to_shared(p));
+    asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];\n" : "=r"(r0), "=r"(r1) : "r"(a));
+}
+template <int C, bool DN, int TN, int NTERM = 3>
+__device__ __forceinline__ void tc_body_i8w(uint8_t* smem, const uint8_t* wbase, int rows, int K, int sb0, int sb1, const int* pairs, int tok0, int nt, int top_k, const int8_t* __restrict__ x1,
+                                            const int8_t* __restrict__ x2, const int8_t* __restrict__ x3, const float* __restrict__ xs, float* __restrict__ out, int out_stride,
+                                            const uint32_t* __restrict__ e8p) {
+    constexpr int SB = TcStage16<C>::kBytes, BSB = TcStage16<C>::kB, NC = TcStage16<C>::kNc, RW = TcStage16<C>::kRw;
+    constexpr int NT8W = TN / 16, NQ2 = (TN + 31) / 32;   // n8 tiles per warp; 32-token rows of the activation loads
+    auto pair_of = [&](int tk) { return pairs ? pairs[tk] : tok0 + tk; };
+    int8_t* Wi = reinterpret_cast<int8_t*>(smem + 2 * SB);
+    int8_t* X1 = Wi + kTcM * kI8Ld;
+    int8_t* X2 = X1 + TN * kI8Ld;
+    int8_t* X3 = X2 + TN * kI8Ld;
+    uint32_t* s_tab = reinterpret_cast<uint32_t*>(X3 + TN * kI8Ld);
+    float* Sx = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(s_tab) + ((C == 1 || C == 7) ? 2048 : 0));
+    float* Cb = reinterpret_cast<float*>(smem);
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int wrow = warp & 3, jt0 = (warp >> 2) * NT8W;
+    const int row0 = blockIdx.x * kTcM;
+    const int nsb = K >> 8, ngr = K >> 6;
+    const int dr = tid >> 2, du = (tid & 3) * 2;   // decode / staging row, first of the thread's 2 units of a group
+    const int grow = row0 + dr < rows ? row0 + dr : row0;
+    const int gq = lane >> 2, tq = lane & 3;
+    const int rA = wrow * 16 + gq, rB = rA + 8;
+    const bool okA = row0 + rA < rows, okB = row0 + rB < rows;
+    const int xc8 = (tid & 7) * 8, xr0 = tid >> 3;   // 8 bytes of the 64 of a group row, token rows xr0 + 32 q
+    const int aoff = (wrow * 16 + ((lane >> 3) & 1) * 8 + (lane & 7)) * kI8Ld + (lane >> 4) * 16;                              // A: ldmatrix x4 lane address
+    const int boff4 = (jt0 * 8 + ((lane >> 4) & 1) * 8 + (lane & 7)) * kI8Ld + ((lane >> 3) & 1) * 16;                        // B: x4 (two n8 tiles)
+    const int boff2 = (jt0 * 8 + (lane & 7)) * kI8Ld + ((lane >> 3) & 1) * 16;                                                 // B: x2 (one n8 tile)
+    int xrow[NQ2];
+#pragma unroll
+    for (int q = 0; q < NQ2; ++q) {
+        const int tk = xr0 + 32 * q;
+        xrow[q] = (tk < TN && tk < nt) ? (DN ? pair_of(tk) : pair_of(tk) / top_k) : -1;
+    }
+    const int sxrow = tid < nt ? (DN ? pair_of(tid) : pair_of(tid) / top_k) : -1;
+    fill_tab<C>(s_tab, e8p, tid, 256);
+    float tot[NT8W][4];
+#pragma unroll
+    for (int jj = 0; jj < NT8W; ++jj) tot[jj][0] = tot[jj][1] = tot[jj][2] = tot[jj][3] = 0.0f;
+    uint2 r1[NQ2], r2[NQ2], r3[NQ2];
+    float rs = 1.0f;
+    auto fetch_x = [&](int gi) {
+#pragma unroll
+        for (int q = 0; q < NQ2; ++q) {
+            if (xrow[q] >= 0) {
+                const size_t o = static_cast<size_t>(xrow[q]) * K + static_cast<size_t>(gi) * 64 + xc8;
+                r1[q] = *reinterpret_cast<const uint2*>(x1 + o);
+                r2[q] = *reinterpret_cast<const uint2*>(x2 + o);
+                if (NTERM == 3) r3[q] = *reinterpret_cast<const uint2*>(x3 + o);
+            }
+        }
+        if (tid < TN) rs = sxrow >= 0 ? xs[static_cast<size_t>(sxrow) * ngr + gi] : 1.0f;
+    };
+    auto store_x = [&]() {
+#pragma unroll
+        for (int q = 0; q < NQ2; ++q) {
+            if (xrow[q] >= 0) {
+                const int tk = xr0 + 32 * q;
+                *reinterpret_cast<uint2*>(X1 + tk * kI8Ld + xc8) = r1[q];
+                *reinterpret_cast<uint2*>(X2 + tk * kI8Ld + xc8) = r2[q];
+                if (NTERM == 3) *reinterpret_cast<uint2*>(X3 + tk * kI8Ld + xc8) = r3[q];
+            }
+        }
+        if (tid < TN) Sx[tid] = rs;
+    };
+    const size_t rowbytes = static_cast<size_t>(nsb) * BSB;
+    const uint8_t* rowp = wbase + static_cast<size_t>(grow) * rowbytes;
+    const uint32_t wlo = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(wbase));
+    const uint32_t loA = wlo + static_cast<uint32_t>((row0 + rA < rows ? row0 + rA : row0) * rowbytes), loB = wlo + static_cast<uint32_t>((row0 + rB < rows ? row0 + rB : row0) * rowbytes);
+    const uint32_t loW = wlo + static_cast<uint32_t>(grow * rowbytes);
+    auto issue = [&](int sb, int buf) {
+        const uintptr_t a = reinterpret_cast<uintptr_t>(rowp) + static_cast<uintptr_t>(sb) * BSB;
+        const uintptr_t a16 = a & ~static_cast<uintptr_t>(15), end = a + BSB;
+        uint8_t* dst = smem + buf * SB + dr * RW;
+#pragma unroll
+        for (int c = (tid & 3); c < NC; c += 4) {
+            const uintptr_t cs = a16 + 16u * c;
+            const int n = cs >= end ? 0 : (end - cs >= 16 ? 16 : static_cast<int>(end - cs));
+            if (n > 0) cp_async16z(dst + 16 * c, reinterpret_cast<const void*>(cs), n);
+        }
+    };
+    issue(sb0, 0);
+    dk::cp_async_commit();
+    fetch_x(sb0 * 4);
+    store_x();
+    for (int sb = sb0; sb < sb1; ++sb) {
+        if (sb + 1 < sb1) {
+            issue(sb + 1, (sb - sb0 + 1) & 1);
+            dk::cp_async_commit();
+            dk::cp_async_wait<1>();
+        } else {
+            dk::cp_async_wait<0>();
+        }
+        __syncthreads();
+        const uint8_t* cur = smem + ((sb - sb0) & 1) * SB;
+        const uint32_t sbo = static_cast<uint32_t>(sb) * BSB;
+        const uint8_t* blk = cur + dr * RW + ((loW + sbo) & 15u);
+        const uint8_t* blkA = cur + rA * RW + ((loA + sbo) & 15u);
+        const uint8_t* blkB = cur + rB * RW + ((loB + sbo) & 15u);
+        const float DhA = __half2float(__ushort_as_half(static_cast<unsigned short>(ld16(blkA)))), DhB = __half2float(__ushort_as_half(static_cast<unsigned short>(ld16(blkB))));
+        constexpr float kHalfScale = code_signed(C) ? 1.0f : 0.5f;
+#pragma unroll
+        for (int g = 0; g < 4; ++g) {   // q4dev: unrolled: the row / misalignment arithmetic of the superblock is shared by its 4 groups
+            const int gi = sb * 4 + g;
+            if (gi + 1 < sb1 * 4) fetch_x(gi + 1);
+            {
+                const uint2 u0 = unpack8_i8<C>(blk, g * 8 + du, s_tab), u1 = unpack8_i8<C>(blk, g * 8 + du + 1, s_tab);
+                *reinterpret_cast<uint4*>(Wi + dr * kI8Ld + du * 8) = make_uint4(u0.x, u0.y, u1.x, u1.y);
+            }
+            __syncthreads();
+            uint32_t a[2][4];
+#pragma unroll
+            for (int kk = 0; kk < 2; ++kk) dk::ldsm_x4(a[kk], Wi + aoff + kk * 32);
+            auto mma_term = [&](int (&acc)[NT8W][4], const int8_t* Xt) {
+#pragma unroll
+                for (int kk = 0; kk < 2; ++kk) {
+                    if constexpr (NT8W == 1) {
+                        if (jt0 * 8 < nt) {
+                            uint32_t b0, b1;
+                            ldsm_x2(b0, b1, Xt + boff2 + kk * 32);
+                            mma_s8_16832(acc[0], a[kk], b0, b1);
+                        }
+                    } else {
+#pragma unroll
+                        for (int p = 0; p < NT8W / 2; ++p) {
+                            const int tb = (jt0 + 2 * p) * 8;
+                            if (tb < nt) {
+                                uint32_t b[4];
+                                dk::ldsm_x4(b, Xt + boff4 + p * 16 * kI8Ld + kk * 32);
+                                mma_s8_16832(acc[2 * p], a[kk], b[0], b[1]);
+                                if (tb + 8 < nt) mma_s8_16832(acc[2 * p + 1], a[kk], b[2], b[3]);
+                            }
+                        }
+                    }
+                }
+            };
+            auto shl7 = [&](int (&acc)[NT8W][4]) {
+#pragma unroll
+                for (int jj = 0; jj < NT8W; ++jj)
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) acc[jj][i] <<= 7;
+            };
+            float cg[NT8W][4];
+            int hi[NT8W][4];
+#pragma unroll
+            for (int jj = 0; jj < NT8W; ++jj) hi[jj][0] = hi[jj][1] = hi[jj][2] = hi[jj][3] = 0;
+            mma_term(hi, X1);
+            if constexpr (NTERM == 2) {
+                shl7(hi);
+                mma_term(hi, X2);
+#pragma unroll
+                for (int jj = 0; jj < NT8W; ++jj)
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) cg[jj][i] = static_cast<float>(hi[jj][i]) * (1.0f / 128.0f);
+            } else {
+                int lo[NT8W][4];
+#pragma unroll
+                for (int jj = 0; jj < NT8W; ++jj) lo[jj][0] = lo[jj][1] = lo[jj][2] = lo[jj][3] = 0;
+                mma_term(lo, X2);
+                shl7(lo);
+                mma_term(lo, X3);
+#pragma unroll
+                for (int jj = 0; jj < NT8W; ++jj)
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) cg[jj][i] = fmaf(static_cast<float>(lo[jj][i]), 1.0f / 16384.0f, static_cast<float>(hi[jj][i]));
+            }
+            const float effA = okA ? DhA * div255(blkA[2 + g]) * kHalfScale : 0.0f, effB = okB ? DhB * div255(blkB[2 + g]) * kHalfScale : 0.0f;   // div255 = the correctly rounded u / 255.0f
+#pragma unroll
+            for (int jj = 0; jj < NT8W; ++jj) {
+                const int tk = (jt0 + jj) * 8 + 2 * tq;
+                const float c0 = Sx[tk], c1 = Sx[tk + 1];
+                tot[jj][0] += (effA * c0) * cg[jj][0];
+                tot[jj][1] += (effA * c1) * cg[jj][1];
+                tot[jj][2] += (effB * c0) * cg[jj][2];
+                tot[jj][3] += (effB * c1) * cg[jj][3];
+            }
+            __syncthreads();
+            if (gi + 1 < sb1 * 4) store_x();
+        }
+    }
+#pragma unroll
+    for (int jj = 0; jj < NT8W; ++jj) {
+        const int tk = (jt0 + jj) * 8 + 2 * tq;
+        Cb[tk * kTcCl + rA] = tot[jj][0];
+        Cb[(tk + 1) * kTcCl + rA] = tot[jj][1];
+        Cb[tk * kTcCl + rB] = tot[jj][2];
+        Cb[(tk + 1) * kTcCl + rB] = tot[jj][3];
+    }
+    __syncthreads();
+    for (int i = tid; i < TN * kTcM; i += 256) {
+        const int c = i / kTcM, r = i % kTcM;
+        if (c < nt && row0 + r < rows) out[static_cast<size_t>(pair_of(c)) * out_stride + row0 + r] = Cb[c * kTcCl + r];
+    }
+}
+
+// the 8-warp expert kernel (MODE 8 / 9 on sm_80+): k_tc's tile selection, tc_body_i8w
+template <int C, bool DN, int MODE, int TN>
+__global__ void __launch_bounds__(256) k_tc8(const uint8_t* __restrict__ sec4, const ExpertDesc* __restrict__ desc, int layer_base, const uint8_t* const* __restrict__ slab_ptrs, const int* __restrict__ perm,
+                                             const int* __restrict__ tile_e, const int* __restrict__ tile_j, const int* __restrict__ exp_start, const int* __restrict__ exp_cnt,
+                                             const int* __restrict__ ntiles, int top_k, int rows, int K, int I, const __half* __restrict__ xh, const __half* __restrict__ xl, const __half* __restrict__ xm,
+                                             const float* __restrict__ xs, float* __restrict__ out, const uint32_t* __restrict__ e8p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+    return;
+#else
+    extern __shared__ __align__(128) uint8_t smem[];
+    const int tile = blockIdx.y;
+    if (tile >= ntiles[0]) return;
+    const int e = tile_e[tile], j = tile_j[tile];
+    const ExpertDesc d = desc[layer_base + e];
+    if ((DN ? d.dn_code : d.gu_code) != C) return;
+    const uint8_t* slab = slab_ptrs ? slab_ptrs[layer_base + e] : sec4 + d.off;
+    if (!slab) return;
+    const int first = exp_start[e] + j * TN, nt = min(TN, exp_cnt[e] - j * TN);
+    tc_body_i8w<C, DN, TN, MODE == 9 ? 2 : 3>(smem, slab + (DN ? d.dn_off : 2 * I), rows, K, 0, K >> 8, perm + first, 0, nt, top_k, reinterpret_cast<const int8_t*>(xh),
+                                             reinterpret_cast<const int8_t*>(xm), reinterpret_cast<const int8_t*>(xl), xs, out, rows, e8p);
+#endif
+}
+
 template <int C, bool DN, int MODE, int TN>
 __device__ __forceinline__ void tc_body(uint8_t* smem, const uint8_t* wbase, int rows, int K, int sb0, int sb1, const int* pairs, int tok0, int nt, int top_k, const __half* __restrict__ xh,
                                         const __half* __restrict__ xl, const __half* __restrict__ xm, const float* __restrict__ xs, float* __restrict__ out, int out_stride, const uint32_t* __restrict__ e8p) {
+    if constexpr (MODE == 8 || MODE == 9) {
+        tc_body_i8<C, DN, TN, MODE == 9 ? 2 : 3>(smem, wbase, rows, K, sb0, sb1, pairs, tok0, nt, top_k, reinterpret_cast<const int8_t*>(xh), reinterpret_cast<const int8_t*>(xm), reinterpret_cast<const int8_t*>(xl), xs, out,
+                              out_stride, e8p);
+        return;
+    }
     constexpr int SB = TcStage<C>::kBytes, NQ = TN / 16;
     auto pair_of = [&](int tk) { return pairs ? pairs[tk] : tok0 + tk; };
     uint8_t* stg[2] = {smem, smem + SB};
@@ -813,7 +1328,7 @@ __device__ __forceinline__ void tc_body(uint8_t* smem, const uint8_t* wbase, int
                 }
             }
 #endif
-            const float effA = okA ? DhA * (static_cast<float>(blkA[2 + g]) / 255.0f) * kHalfScale : 0.0f, effB = okB ? DhB * (static_cast<float>(blkB[2 + g]) / 255.0f) * kHalfScale : 0.0f;
+            const float effA = okA ? DhA * div255(blkA[2 + g]) * kHalfScale : 0.0f, effB = okB ? DhB * div255(blkB[2 + g]) * kHalfScale : 0.0f;   // q4dev: div255 = u / 255.0f, no IEEE division
 #pragma unroll
             for (int jj = 0; jj < TN / 8; ++jj) {
                 const float c0 = Sx[jj * 8 + 2 * tq], c1 = Sx[jj * 8 + 2 * tq + 1];
@@ -1093,6 +1608,9 @@ struct TcArgs {
     cudaStream_t s;
 };
 
+// MODE 8: the int8 terms are a1 = xh bytes [0, elems), a2 = xh bytes [elems, 2 elems) (xh holds 2 bytes per element), a3 = xl bytes [0, elems): no third buffer
+__half* i8_mid(const GroupWork& w, size_t elems) { return reinterpret_cast<__half*>(reinterpret_cast<int8_t*>(w.xh) + elems); }
+
 template <bool DN, int MODE, int TN, int C>
 void tc_run(const TcArgs& a) {
 #if defined(STRATA_USE_HIP)
@@ -1101,13 +1619,22 @@ void tc_run(const TcArgs& a) {
     const size_t smem = tc_smem_bytes<C>(MODE, TN, dk::volta_extra_smem());
 #endif
     auto kern = k_tc<C, DN, MODE, TN>;
+    int nth = 128;
 #if !defined(STRATA_USE_HIP)
+    static const bool wide = [] { const char* e = std::getenv("STRATA_Q4_TC8W"); return !(e && *e == '0'); }();   // q4dev: the 8-warp int8 tile (=0: the 4-warp one)
+    if constexpr (MODE == 8 || MODE == 9) {
+        if (wide) {
+            kern = k_tc8<C, DN, MODE, TN>;
+            nth = 256;
+        }
+    }
     cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem));
 #endif
     const GroupWork& w = *a.w;
     const int max_tiles = std::min(w.max_tiles, a.P / TN + w.n_exp + 1);
     const dim3 grid((a.rows + kTcM - 1) / kTcM, max_tiles);
-    kern<<<grid, 128, smem, a.s>>>(a.sec4, a.desc, a.layer_base, a.slab_ptrs, w.perm, w.tile_e, w.tile_j, w.exp_start, w.exp_cnt, w.ntiles, a.top_k, a.rows, a.K, a.I, w.xh, w.xl, w.xm, w.xs, a.out, e8p_dev());
+    const __half* xm = (MODE == 8 || MODE == 9) ? i8_mid(w, static_cast<size_t>(DN ? a.P : a.P / a.top_k) * a.K) : w.xm;
+    kern<<<grid, nth, smem, a.s>>>(a.sec4, a.desc, a.layer_base, a.slab_ptrs, w.perm, w.tile_e, w.tile_j, w.exp_start, w.exp_cnt, w.ntiles, a.top_k, a.rows, a.K, a.I, w.xh, w.xl, xm, w.xs, a.out, e8p_dev());
     {
         static bool said = false;
         const cudaError_t le = cudaGetLastError();
@@ -1140,6 +1667,10 @@ void tc_mode(int mode, const TcArgs& a) {
     switch (mode) {
     case 1: tc_tn<DN, 1>(a); break;
     case 4: tc_tn<DN, 4>(a); break;
+#if !defined(STRATA_USE_HIP)
+    case 8: tc_tn<DN, 8>(a); break;
+    case 9: tc_tn<DN, 9>(a); break;
+#endif
     default: tc_tn<DN, 0>(a); break;
     }
 }
@@ -1153,6 +1684,16 @@ bool tc_is_volta(int dev) {
     cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev);
     cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, dev);
     return maj == 7 && mnr == 0;
+#endif
+}
+bool tc_has_i8(int dev) {   // q4dev MODE 8: mma m16n8k32 s8 (sm_80+)
+#if defined(STRATA_USE_HIP)
+    (void) dev;
+    return false;
+#else
+    int maj = 0;
+    cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev);
+    return maj >= 8;
 #endif
 }
 
@@ -1172,7 +1713,8 @@ bool tc_split(GroupWork& w, const float* x, size_t n_rows, int K, int mode, cuda
     }
     const size_t n_groups = elems / 64;
     const unsigned blocks = static_cast<unsigned>((n_groups + 7) / 8);
-    if (mode & 1) k_split_act<1><<<blocks, 256, 0, s>>>(x, n_groups, w.xh, w.xl, w.xm, w.xs);
+    if (mode == 8) k_split_act<8><<<blocks, 256, 0, s>>>(x, n_groups, w.xh, w.xl, i8_mid(w, elems), w.xs);
+    else if (mode & 1) k_split_act<1><<<blocks, 256, 0, s>>>(x, n_groups, w.xh, w.xl, w.xm, w.xs);
     else if (mode & 4) k_split_act<4><<<blocks, 256, 0, s>>>(x, n_groups, w.xh, w.xl, w.xm, w.xs);
     else k_split_act<0><<<blocks, 256, 0, s>>>(x, n_groups, w.xh, w.xl, w.xm, w.xs);
     return true;
@@ -1184,9 +1726,14 @@ bool tc_go(bool dn, GroupWork& w, const uint8_t* sec4, const ExpertDesc* desc, i
     int dev = 0;
     cudaGetDevice(&dev);
     if (tc_is_volta(dev)) mode &= ~4;   // the WMMA group step uses both terms
+    if (mode == 8 && !tc_has_i8(dev)) mode = 0;
     const int K = dn ? I : D;
     if (!tc_split(w, x, dn ? static_cast<size_t>(P) : static_cast<size_t>(P / top_k), K, mode, s)) return false;
     TcArgs a{&w, sec4, desc, layer_base, slab_ptrs, P, top_k, dn ? D : 2 * I, K, I, out, mask, s};
+    {   // q4dev: STRATA_Q4_MOE_I8_TERMS=2: the experts use 2 of the 3 int8 activation terms (MODE 9)
+        static const int terms = [] { const char* e = std::getenv("STRATA_Q4_MOE_I8_TERMS"); return e && *e ? std::atoi(e) : 3; }();
+        if (mode == 8 && terms == 2) mode = 9;
+    }
     if (dn) tc_mode<true>(mode, a);
     else tc_mode<false>(mode, a);
     return true;
@@ -1224,6 +1771,8 @@ struct DenseWs {
     GroupWork g;   // only the pre-split activation buffers are used
     float* part = nullptr;
     size_t part_cap = 0;
+    uint8_t* rp = nullptr;   // q4dev MODE 8: an S8_K matrix without a packed copy, repacked for this call (int8 [rows][K] + fp32 group scales)
+    size_t rp_cap = 0;
 };
 std::mutex g_dw_mu;
 std::map<cudaStream_t, DenseWs>& dense_map() {
@@ -1237,7 +1786,7 @@ void dense_run(const uint8_t* W, int rows, int K, int N, const GroupWork& g, flo
     auto kern = k_tc_dense<C, MODE, TN>;
     cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem));
     const dim3 grid((rows + kTcM - 1) / kTcM, (N + TN - 1) / TN, nz);
-    kern<<<grid, 128, smem, s>>>(W, rows, K, N, g.xh, g.xl, g.xm, g.xs, out, out_stride, zstride, e8p_dev());
+    kern<<<grid, 128, smem, s>>>(W, rows, K, N, g.xh, g.xl, MODE == 8 ? i8_mid(g, static_cast<size_t>(N) * K) : g.xm, g.xs, out, out_stride, zstride, e8p_dev());
 }
 template <int C, int MODE>
 void dense_tn(int tn, const uint8_t* W, int rows, int K, int N, const GroupWork& g, float* out, int out_stride, size_t zstride, int nz, cudaStream_t s) {
@@ -1250,6 +1799,7 @@ void dense_mode(int mode, int tn, const uint8_t* W, int rows, int K, int N, cons
     switch (mode) {
     case 1: dense_tn<C, 1>(tn, W, rows, K, N, g, out, out_stride, zstride, nz, s); break;
     case 4: dense_tn<C, 4>(tn, W, rows, K, N, g, out, out_stride, zstride, nz, s); break;
+    case 8: dense_tn<C, 8>(tn, W, rows, K, N, g, out, out_stride, zstride, nz, s); break;
     default: dense_tn<C, 0>(tn, W, rows, K, N, g, out, out_stride, zstride, nz, s); break;
     }
 }
@@ -1262,6 +1812,159 @@ __global__ void k_sum_z(const float* __restrict__ part, int nz, size_t zstride, 
     float a = part[i];
     for (int z = 1; z < nz; ++z) a += part[z * zstride + i];
     out[t * out_stride + r] = a;
+}
+
+
+// ---------------------------------------------------------------------------------------------------------------------------------------------- q4dev: int8 GEMM on the packed S8_K layout (MODE 8)
+// out[t][r] = sum_g ep[r][g] * xs[t][g] * (S1 + S2 / 128 + S3 / 16384), S_i = the exact int32 group sums of the int8 weights q[r][64 g ..] with the activation terms x_i[t][64 g ..]
+// (k_split_act<8>): the arithmetic of tc_body_i8 / repack_s8 (ep = Dh * (byte / 255)), in a conventional multistage GEMM: CTA 128 rows x 64 tokens, 8 warps of 32 x 32, one 64-group
+// per stage, 3 stages of 16-byte cp.async, m16n8k32 s8 MMAs, the group combine in registers.  Grid (row blocks, token tiles, K slices); slice z covers the groups [z per, (z + 1) per).
+constexpr int kI8pM = 128, kI8pN = 64, kI8pS = 3;
+constexpr int kI8pA = kI8pM * kI8Ld, kI8pX = kI8pN * kI8Ld;
+constexpr int kI8pStage = kI8pA + 3 * kI8pX + kI8pM * 4 + kI8pN * 4;
+__device__ __forceinline__ void cp_async16(void* dst, const void* src) {
+    const unsigned a = static_cast<unsigned>(__cvta_generic_to_shared(dst));
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(a), "l"(src));
+}
+__device__ __forceinline__ void cp_async4g(void* dst, const void* src) {
+    const unsigned a = static_cast<unsigned>(__cvta_generic_to_shared(dst));
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n" ::"r"(a), "l"(src));
+}
+template <int W>
+__device__ __forceinline__ void cp_wait() { asm volatile("cp.async.wait_group %0;\n" ::"n"(W)); }
+__device__ __forceinline__ void cp_commit() { asm volatile("cp.async.commit_group;\n" ::); }
+// S8_K -> packed (repack_s8's layout and scale formula): one thread per 16 output bytes; the source superblock (262 bytes) is 2-byte aligned
+__global__ void k_repack8(const uint8_t* __restrict__ W, int rows, int K, int8_t* __restrict__ q, float* __restrict__ sc) {
+    const int nsb = K >> 8;
+    const size_t total = static_cast<size_t>(rows) * nsb * 16;
+    for (size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < total; i += static_cast<size_t>(gridDim.x) * blockDim.x) {
+        const size_t sbi = i >> 4, row = sbi / nsb, sb = sbi - row * nsb;
+        const int c = static_cast<int>(i & 15);
+        const uint16_t* src = reinterpret_cast<const uint16_t*>(W + sbi * 262);
+        uint32_t w[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) w[j] = static_cast<uint32_t>(src[3 + c * 8 + 2 * j]) | (static_cast<uint32_t>(src[3 + c * 8 + 2 * j + 1]) << 16);
+        *reinterpret_cast<uint4*>(q + row * K + sb * 256 + c * 16) = make_uint4(w[0], w[1], w[2], w[3]);
+        if (c < 4) {
+            const uint8_t* blk = W + sbi * 262;
+            const float Dh = __half2float(__ushort_as_half(src[0]));
+            sc[row * (K >> 6) + sb * 4 + c] = Dh * (static_cast<float>(blk[2 + c]) / 255.0f);
+        }
+    }
+}
+__device__ __forceinline__ float i2f_exact(int v) { return __int_as_float(v + 0x4B400000) - 12582912.0f; }   // |v| < 2^22: exact, full-rate ALU
+
+__global__ void __launch_bounds__(256, 1) k_i8p(const int8_t* __restrict__ q, const float* __restrict__ ep, int rows, int K, int N, const int8_t* __restrict__ x1, const int8_t* __restrict__ x2,
+                                                 const int8_t* __restrict__ x3, const float* __restrict__ xs, float* __restrict__ out, int out_stride, size_t zstride) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    extern __shared__ __align__(128) uint8_t smem[];
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int wm = warp & 3, wn = warp >> 2;
+    const int row0 = blockIdx.x * kI8pM, tok0 = blockIdx.y * kI8pN;
+    const int nt = min(kI8pN, N - tok0);
+    const int ngr = K >> 6, per = ngr / gridDim.z, g0 = blockIdx.z * per, g1 = g0 + per;
+    out += blockIdx.z * zstride;
+    const int8_t* xt[3] = {x1, x2, x3};
+    auto load = [&](int st, int gi) {
+        uint8_t* S = smem + st * kI8pStage;
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {   // weights: 128 rows x 4 chunks
+            const int idx = tid + 256 * j, r = idx >> 2, c = idx & 3;
+            const int gr = min(row0 + r, rows - 1);
+            cp_async16(S + r * kI8Ld + c * 16, q + static_cast<size_t>(gr) * K + gi * 64 + c * 16);
+        }
+#pragma unroll
+        for (int t = 0; t < 3; ++t) {   // activation terms: 64 tokens x 4 chunks each
+            const int tk = tid >> 2, c = tid & 3;
+            const int gt = min(tok0 + tk, N - 1);
+            cp_async16(S + kI8pA + t * kI8pX + tk * kI8Ld + c * 16, xt[t] + static_cast<size_t>(gt) * K + gi * 64 + c * 16);
+        }
+        float* E = reinterpret_cast<float*>(S + kI8pA + 3 * kI8pX);
+        if (tid < kI8pM) cp_async4g(E + tid, ep + static_cast<size_t>(min(row0 + tid, rows - 1)) * ngr + gi);
+        else if (tid < kI8pM + kI8pN) cp_async4g(E + tid, xs + static_cast<size_t>(min(tok0 + tid - kI8pM, N - 1)) * ngr + gi);
+    };
+    float tot[2][4][4];
+#pragma unroll
+    for (int a = 0; a < 2; ++a)
+#pragma unroll
+        for (int b = 0; b < 4; ++b) tot[a][b][0] = tot[a][b][1] = tot[a][b][2] = tot[a][b][3] = 0.0f;
+#pragma unroll
+    for (int st = 0; st < kI8pS - 1; ++st) {
+        if (g0 + st < g1) load(st, g0 + st);
+        cp_commit();
+    }
+    const int gq = lane >> 2, tq = lane & 3;
+    const bool n0ok = wn * 32 < nt, n1ok = wn * 32 + 16 < nt;
+#pragma unroll 1
+    for (int gi = g0; gi < g1; ++gi) {
+        cp_wait<kI8pS - 2>();
+        __syncthreads();
+        {
+            const int gp = gi + kI8pS - 1;
+            if (gp < g1) load((gp - g0) % kI8pS, gp);
+            cp_commit();
+        }
+        const uint8_t* S = smem + ((gi - g0) % kI8pS) * kI8pStage;
+        const int8_t* A = reinterpret_cast<const int8_t*>(S);
+        const float* E = reinterpret_cast<const float*>(S + kI8pA + 3 * kI8pX);
+        int ci[3][2][4][4];
+#pragma unroll
+        for (int t = 0; t < 3; ++t)
+#pragma unroll
+            for (int a = 0; a < 2; ++a)
+#pragma unroll
+                for (int b = 0; b < 4; ++b) ci[t][a][b][0] = ci[t][a][b][1] = ci[t][a][b][2] = ci[t][a][b][3] = 0;
+        if (n0ok) {
+#pragma unroll
+            for (int kk = 0; kk < 2; ++kk) {
+                uint32_t a[2][4];
+#pragma unroll
+                for (int mt = 0; mt < 2; ++mt) dk::ldsm_x4(a[mt], A + (wm * 32 + mt * 16 + ((lane >> 3) & 1) * 8 + (lane & 7)) * kI8Ld + kk * 32 + (lane >> 4) * 16);
+#pragma unroll
+                for (int t = 0; t < 3; ++t) {
+                    const int8_t* X = reinterpret_cast<const int8_t*>(S + kI8pA + t * kI8pX);
+#pragma unroll
+                    for (int nq = 0; nq < 2; ++nq) {
+                        if (nq == 0 || n1ok) {
+                            uint32_t b[4];
+                            dk::ldsm_x4(b, X + (wn * 32 + nq * 16 + ((lane >> 4) & 1) * 8 + (lane & 7)) * kI8Ld + kk * 32 + ((lane >> 3) & 1) * 16);
+#pragma unroll
+                            for (int mt = 0; mt < 2; ++mt) {
+                                mma_s8_16832(ci[t][mt][2 * nq], a[mt], b[0], b[1]);
+                                mma_s8_16832(ci[t][mt][2 * nq + 1], a[mt], b[2], b[3]);
+                            }
+                        }
+                    }
+                }
+            }
+#pragma unroll
+            for (int mt = 0; mt < 2; ++mt) {
+                const float eA = E[wm * 32 + mt * 16 + gq], eB = E[wm * 32 + mt * 16 + gq + 8];
+#pragma unroll
+                for (int n8 = 0; n8 < 4; ++n8) {
+                    const float c0 = E[kI8pM + wn * 32 + n8 * 8 + 2 * tq], c1 = E[kI8pM + wn * 32 + n8 * 8 + 2 * tq + 1];
+                    float cg[4];
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) cg[i] = fmaf(i2f_exact(ci[2][mt][n8][i]), 1.0f / 16384.0f, fmaf(i2f_exact(ci[1][mt][n8][i]), 1.0f / 128.0f, i2f_exact(ci[0][mt][n8][i])));
+                    tot[mt][n8][0] += (eA * c0) * cg[0];
+                    tot[mt][n8][1] += (eA * c1) * cg[1];
+                    tot[mt][n8][2] += (eB * c0) * cg[2];
+                    tot[mt][n8][3] += (eB * c1) * cg[3];
+                }
+            }
+        }
+    }
+    cp_wait<0>();
+#pragma unroll
+    for (int mt = 0; mt < 2; ++mt)
+#pragma unroll
+        for (int n8 = 0; n8 < 4; ++n8)
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const int r = row0 + wm * 32 + mt * 16 + gq + (i >> 1) * 8, c = wn * 32 + n8 * 8 + 2 * tq + (i & 1);
+                if (r < rows && c < nt) out[static_cast<size_t>(tok0 + c) * out_stride + r] = tot[mt][n8][i];
+            }
+#endif
 }
 
 // R <= 8 rows of a packed S8_K matrix, one warp per token, fp32 arithmetic on the float activations
@@ -1299,8 +2002,71 @@ __global__ void __launch_bounds__(128) k_s8_rows_tok(const int8_t* __restrict__ 
 }
 }  // namespace
 
+namespace {
+// the int8 GEMM on activations already split by tc_split(ws.g, ..., mode 8)
+bool i8p_launch(DenseWs& ws, const int8_t* q, const float* e, int rows, int K, int N, float* out, int out_stride, int dev, cudaStream_t s) {
+        const int rb8 = (rows + kI8pM - 1) / kI8pM, tt8 = (N + kI8pN - 1) / kI8pN, ngr = K >> 6;
+        int nz8 = 1;
+        while (rb8 * tt8 * nz8 < 164 && nz8 < 16 && ngr % (nz8 * 2) == 0 && ngr / (nz8 * 2) >= 4) nz8 *= 2;
+        float* dst = out;
+        int stride = out_stride;
+        size_t zs = 0;
+        if (nz8 > 1) {
+            const size_t needp = static_cast<size_t>(nz8) * N * rows;
+            if (needp > ws.part_cap) {
+                cudaFree(ws.part);
+                ws.part = nullptr;
+                ws.part_cap = 0;
+                if (cudaMalloc(reinterpret_cast<void**>(&ws.part), needp * 4) != cudaSuccess) { ws.part = nullptr; return false; }
+                ws.part_cap = needp;
+            }
+            dst = ws.part;
+            stride = rows;
+            zs = static_cast<size_t>(N) * rows;
+        }
+        constexpr int smem8 = kI8pS * kI8pStage;
+        static std::atomic<bool> attr[16];
+        if (dev < 0 || dev >= 16 || !attr[dev].load()) { cudaFuncSetAttribute(k_i8p, cudaFuncAttributeMaxDynamicSharedMemorySize, smem8); if (dev >= 0 && dev < 16) attr[dev] = true; }
+        const int8_t* xb = reinterpret_cast<const int8_t*>(ws.g.xh);
+        k_i8p<<<dim3(rb8, tt8, nz8), 256, smem8, s>>>(q, e, rows, K, N, xb, xb + static_cast<size_t>(N) * K, reinterpret_cast<const int8_t*>(ws.g.xl), ws.g.xs, dst, stride, zs);
+        if (nz8 > 1) k_sum_z<<<static_cast<unsigned>((static_cast<size_t>(N) * rows + 255) / 256), 256, 0, s>>>(ws.part, nz8, zs, N, rows, out, out_stride);
+    return cudaGetLastError() == cudaSuccess;
+}
+
+}  // namespace
+
+bool i8p_gemm(const int8_t* q, const float* ep, int rows, int K, const float* x, int N, float* out, int out_stride, cudaStream_t s) {
+    if (!q || !ep || (K & 63) || N < 1 || rows < 1) return false;
+    int dev = 0;
+    cudaGetDevice(&dev);
+    if (!tc_has_i8(dev)) return false;
+    DenseWs* ws;
+    {
+        std::lock_guard<std::mutex> lk(g_dw_mu);
+        ws = &dense_map()[s];
+    }
+    if (!tc_split(ws->g, x, static_cast<size_t>(N), K, 8, s)) return false;
+    return i8p_launch(*ws, q, ep, rows, K, N, out, out_stride, dev, s);
+}
+
+__global__ void k_quant_rows_i8(const float* __restrict__ W, int rows, int K, int8_t* __restrict__ q, float* __restrict__ ep) {
+    const size_t ng = static_cast<size_t>(rows) * (K >> 6);
+    const int lane = threadIdx.x & 31;
+    for (size_t gi = (static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x) >> 5; gi < ng; gi += (static_cast<size_t>(gridDim.x) * blockDim.x) >> 5) {
+        const float2 v = *reinterpret_cast<const float2*>(W + gi * 64 + lane * 2);
+        float am = fmaxf(fabsf(v.x), fabsf(v.y));
+#pragma unroll
+        for (int off = 16; off >= 1; off >>= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, off));
+        const float sc = am > 0.0f ? am / 127.0f : 1.0f, inv = 1.0f / sc;
+        const int a0 = __float2int_rn(v.x * inv), a1 = __float2int_rn(v.y * inv);
+        *reinterpret_cast<uint16_t*>(q + gi * 64 + lane * 2) = static_cast<uint16_t>((a0 & 0xFF) | ((a1 & 0xFF) << 8));
+        if (lane == 0) ep[gi] = sc;
+    }
+}
+void quant_rows_i8(const float* W, int rows, int K, int8_t* q, float* ep, cudaStream_t s) { k_quant_rows_i8<<<1024, 256, 0, s>>>(W, rows, K, q, ep); }
+
 bool dense_gemm(const uint8_t* W, int code, int rows, int K, const int8_t* qp, const float* ep, const float* x, int N, float* out, int out_stride, cudaStream_t s) {
-    if (!W || (K & 255) || N < 1 || rows < 1) return false;
+    if ((!W && !(code == 8 && qp && ep)) || (K & 255) || N < 1 || rows < 1) return false;   // q4dev: W == nullptr = the original was freed (packed copy only)
     {
         int dv = 0;
         cudaGetDevice(&dv);
@@ -1318,17 +2084,39 @@ bool dense_gemm(const uint8_t* W, int code, int rows, int K, const int8_t* qp, c
         return true;
     }
     if (code != 4 && code != 5 && code != 6 && code != 8) return false;
+    if (!W && (g_dense_tc_mode != 8)) return false;   // q4dev: only the int8 path reads the packed copy
     int dev = 0;
     cudaGetDevice(&dev);
     int mode = g_dense_tc_mode;
     if (tc_is_volta(dev)) mode &= ~4;
-    if (mode != 1 && mode != 4) mode = 0;
+    if (mode == 8 && !tc_has_i8(dev)) mode = 0;
+    if (mode != 1 && mode != 4 && mode != 8) mode = 0;
     DenseWs* ws;
     {
         std::lock_guard<std::mutex> lk(g_dw_mu);
         ws = &dense_map()[s];
     }
     if (!tc_split(ws->g, x, static_cast<size_t>(N), K, mode, s)) return false;
+    static const bool i8p_on = [] { const char* e = std::getenv("STRATA_Q4_I8P"); return !e || std::atoi(e) != 0; }();
+    if (mode == 8 && code == 8 && i8p_on) {   // q4dev: the int8 GEMM on the packed layout (a matrix without a packed copy is repacked first)
+        const int8_t* q = qp;
+        const float* e = ep;
+        if (!q || !e) {
+            const size_t qb = static_cast<size_t>(rows) * K, need = qb + static_cast<size_t>(rows) * (K / 64) * 4;
+            if (need > ws->rp_cap) {
+                cudaFree(ws->rp);
+                ws->rp = nullptr;
+                ws->rp_cap = 0;
+                if (cudaMalloc(reinterpret_cast<void**>(&ws->rp), need) != cudaSuccess) { ws->rp = nullptr; return false; }
+                ws->rp_cap = need;
+            }
+            k_repack8<<<1024, 256, 0, s>>>(W, rows, K, reinterpret_cast<int8_t*>(ws->rp), reinterpret_cast<float*>(ws->rp + qb));
+            q = reinterpret_cast<const int8_t*>(ws->rp);
+            e = reinterpret_cast<const float*>(ws->rp + qb);
+        }
+        return i8p_launch(*ws, q, e, rows, K, N, out, out_stride, dev, s);
+    }
+    if (!W) return false;   // q4dev: no packed int8 path on this card / setting
     const int rb = (rows + kTcM - 1) / kTcM, nsb = K >> 8;
     int tn = 16;
     for (int cand : {64, 32}) {
@@ -1370,11 +2158,14 @@ void dense_release() {
     for (auto& kv : dense_map()) {
         grouped_free(kv.second.g);
         cudaFree(kv.second.part);
+        cudaFree(kv.second.rp);
     }
     dense_map().clear();
 }
 #else
 bool dense_gemm(const uint8_t*, int, int, int, const int8_t*, const float*, const float*, int, float*, int, cudaStream_t) { return false; }
+bool i8p_gemm(const int8_t*, const float*, int, int, const float*, int, float*, int, cudaStream_t) { return false; }
+void quant_rows_i8(const float*, int, int, int8_t*, float*, cudaStream_t) {}
 void dense_release() {}
 #endif
 

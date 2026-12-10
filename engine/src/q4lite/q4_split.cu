@@ -377,6 +377,13 @@ bool Q4Engine::spec_logits(float* host, int N, std::string& err) {
     return st_.back()->spec_logits(host, N, err);
 }
 
+bool Q4Engine::topk_rows(int N, uint64_t* keys, int* nf, std::string& err) {
+    if (!sync(err)) return false;
+    const DevGuard g(st_.back()->device());
+    cudaSetDevice(st_.back()->device());
+    return st_.back()->topk_rows(N, keys, nf, err);
+}
+
 bool Q4Engine::spec_commit_keep(int keep, int next_tok, std::string& err) {
     if (!sync(err)) return false;
     const DevGuard g(st_.back()->device());
@@ -499,6 +506,44 @@ bool Q4Engine::kv_load(int pos, const uint8_t* host, std::string& err) {
         if (!ck(cudaSetDevice(s->device()), "cudaSetDevice", err) || !s->kv_load(pos, host + off, err)) return false;
         off += s->kv_bytes(pos);
     }
+    return true;
+}
+
+bool Q4Engine::clear_picture_rows(std::string& err) {
+    if (!sync(err)) return false;
+    const DevGuard g(st_.back()->device());
+    for (Q4Stage* s : st_)
+        if (s->is_first() && (!ck(cudaSetDevice(s->device()), "cudaSetDevice", err) || !s->set_picture_rows(nullptr, 0, {}, err))) return false;
+    return true;
+}
+// ---- q4dev batch slots: every stage switches / copies / steps together (after the queued work)
+int Q4Engine::pos_of(int c) const { return st_.back()->pos_of(c); }
+bool Q4Engine::set_ctx(int c, std::string& err) {
+    if (!sync(err)) return false;
+    const DevGuard g(st_.back()->device());
+    for (Q4Stage* s : st_)
+        if (!ck(cudaSetDevice(s->device()), "cudaSetDevice", err) || !s->set_ctx(c, err)) return false;
+    return true;
+}
+bool Q4Engine::ctx_copy(int src, int dst, std::string& err) {
+    if (!sync(err)) return false;
+    const DevGuard g(st_.back()->device());
+    for (Q4Stage* s : st_)
+        if (!ck(cudaSetDevice(s->device()), "cudaSetDevice", err) || !s->ctx_copy(src, dst, err)) return false;
+    return true;
+}
+bool Q4Engine::forward_rows(const int* ids, int B, const int* ctx, std::vector<float>* logits, std::string& err) {
+    if (!sync(err)) return false;
+    const DevGuard g(st_.back()->device());
+    const int n = static_cast<int>(st_.size());
+    double ms = 0;
+    for (int i = 0; i < n; ++i) {
+        if (i > 0 && !pass_streams(i - 1, B, err)) return false;
+        Q4Stage& S = *st_[static_cast<size_t>(i)];
+        if (!ck(cudaSetDevice(S.device()), "cudaSetDevice", err) || !S.forward_rows(ids, B, ctx, i == n - 1 ? logits : nullptr, err)) return false;
+        ms += S.last_forward_ms;
+    }
+    last_forward_ms = ms;
     return true;
 }
 

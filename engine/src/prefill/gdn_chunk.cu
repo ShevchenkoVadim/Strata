@@ -77,6 +77,7 @@ __global__ void __launch_bounds__(CH) gdn_chunk_cumsum_kernel(float* __restrict_
 // in f32 (CH x CH per chunk-head; the upper triangle of A and P is never written and never read).  Every
 // decay factor is a decay from a LATER token back to an EARLIER one - <= 1 for a real GDN gate - so nothing
 // here can overflow, and delta stays O(beta v) in the fwd solve (gdn_chunk.hpp derives the form).
+template <bool INV>
 __global__ void __launch_bounds__(128) gdn_chunk_kkt_kernel(float* __restrict__ A, float* __restrict__ P,
                                                             const float* __restrict__ h,
                                                             const float* __restrict__ beta,
@@ -124,7 +125,31 @@ __global__ void __launch_bounds__(128) gdn_chunk_kkt_kernel(float* __restrict__ 
                 pk = fmaf(ks[KKT_AT(t, i)], ks[KKT_AT(s, i)], pk);
                 pk1 = fmaf(ks[KKT_AT(t, i + 1)], ks[KKT_AT(s, i + 1)], pk1);
             }
-            Ap[t * CH + s] = (pk + pk1) * dec * beta[(base + t) * HV + hh];
+            const float a = (pk + pk1) * dec * beta[(base + t) * HV + hh];
+            if (INV) sh[2 * CH * SP + t * (CH + 1) + s] = a;
+            else Ap[t * CH + s] = a;
+        }
+    }
+    if (INV) {   // q4dev: T = (I + A)^-1 (unit lower triangular), column j by thread j, written over A (fwd2 reads T)
+        __syncthreads();   // every A entry is in shared memory; the q tile is free for T
+        const float* As = sh + 2 * CH * SP;
+        float* Ts = qs;   // [CH][CH + 1]
+        const int j = threadIdx.x;
+        if (j < CH) {
+            for (int i = 1; i < CH; ++i) {
+                if (i <= j) continue;
+                float acc = -As[i * (CH + 1) + j], acc1 = 0.0f;
+                for (int s2 = j + 1; s2 < i; s2 += 2) {
+                    acc = fmaf(-As[i * (CH + 1) + s2], Ts[s2 * (CH + 1) + j], acc);
+                    if (s2 + 1 < i) acc1 = fmaf(-As[i * (CH + 1) + s2 + 1], Ts[(s2 + 1) * (CH + 1) + j], acc1);
+                }
+                Ts[i * (CH + 1) + j] = acc + acc1;
+            }
+        }
+        __syncthreads();
+        for (int p = threadIdx.x; p < CH * CH; p += blockDim.x) {
+            const int t = p / CH, s2 = p % CH;
+            if (s2 < t) Ap[t * CH + s2] = Ts[t * (CH + 1) + s2];
         }
     }
 }
@@ -220,6 +245,239 @@ __global__ void __launch_bounds__(128) gdn_chunk_fwd_kernel(float* __restrict__ 
     }
 #pragma unroll
     for (int r = 0; r < NS; ++r) state[((size_t) (w * NS + r) * HV + hh) * S + col] = W[r];
+}
+
+// ---------------------------------------------------------------- q4dev: kkt + inverse for fwd2 (FP32)
+// P (s <= t) as gdn_chunk_kkt_kernel, and T = (I + A)^-1 (strict lower part) in place of A.  The Gram products are register-tiled
+// (thread = 4 t rows x 8 s columns, interleaved so the float4 reads of a quarter warp hit distinct banks; the whole 64x64 square is
+// computed, the upper triangle dropped); the inverse is blocked: the four 16x16 diagonal blocks by substitution (a column per thread),
+// then T_ij = -T_ii sum_{k=j}^{i-1} A_ik T_kj by block distance.  FP32 throughout.
+constexpr int KI_SP = S + 4;
+constexpr int KI_SMEM = (2 * CH * KI_SP + 2 * CH * (CH + 1) + CH) * (int) sizeof(float);
+__global__ void __launch_bounds__(128) gdn_chunk_kkt_inv_kernel(float* __restrict__ T, float* __restrict__ P,
+                                                                const float* __restrict__ h,
+                                                                const float* __restrict__ beta,
+                                                                const float* __restrict__ gcum, int nchunks) {
+    extern __shared__ __align__(16) float ski[];
+    float* ks = ski;                    // [CH][KI_SP]
+    float* qs = ks + CH * KI_SP;        // [CH][KI_SP]
+    float* As = qs + CH * KI_SP;        // [CH][CH + 1]
+    float* Ts = As + CH * (CH + 1);     // [CH][CH + 1]
+    float* gs = Ts + CH * (CH + 1);     // [CH]
+    constexpr int L = CH + 1;
+    const int hh = blockIdx.y, ch = blockIdx.x, qh = STRATA_GDN_QH(hh, HK, HV), tid = threadIdx.x;
+    const int64_t base = (size_t) ch * CH;
+    const float* kh = h + base * C + (size_t) HK * S + (size_t) qh * S;
+    const float* qh_ = h + base * C + (size_t) qh * S;
+    for (int i4 = tid; i4 < CH * S / 4; i4 += 128) {
+        const int t = (i4 * 4) / S, j = (i4 * 4) % S;
+        *reinterpret_cast<float4*>(ks + t * KI_SP + j) = *reinterpret_cast<const float4*>(kh + (size_t) t * C + j);
+        *reinterpret_cast<float4*>(qs + t * KI_SP + j) = *reinterpret_cast<const float4*>(qh_ + (size_t) t * C + j);
+    }
+    for (int i = tid; i < CH * L; i += 128) Ts[i] = 0.0f;
+    if (tid < CH) gs[tid] = gcum[(base + tid) * HV + hh];
+    __syncthreads();
+    float* Pp = P + ((size_t) ch * HV + hh) * CH * CH;
+    float* Tp = T + ((size_t) ch * HV + hh) * CH * CH;
+    {
+        const int ty = tid >> 3, tx = tid & 7;   // t = ty + 16 i, s = tx + 8 j
+        float pq[4][8], pk[4][8];
+#pragma unroll
+        for (int i = 0; i < 4; ++i)
+#pragma unroll
+            for (int j = 0; j < 8; ++j) pq[i][j] = pk[i][j] = 0.0f;
+#pragma unroll 1
+        for (int k = 0; k < S; k += 4) {
+            float4 qa[4], ka[4];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                qa[i] = *reinterpret_cast<const float4*>(qs + (ty + 16 * i) * KI_SP + k);
+                ka[i] = *reinterpret_cast<const float4*>(ks + (ty + 16 * i) * KI_SP + k);
+            }
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const float4 kb = *reinterpret_cast<const float4*>(ks + (tx + 8 * j) * KI_SP + k);
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    pq[i][j] = fmaf(qa[i].w, kb.w, fmaf(qa[i].z, kb.z, fmaf(qa[i].y, kb.y, fmaf(qa[i].x, kb.x, pq[i][j]))));
+                    pk[i][j] = fmaf(ka[i].w, kb.w, fmaf(ka[i].z, kb.z, fmaf(ka[i].y, kb.y, fmaf(ka[i].x, kb.x, pk[i][j]))));
+                }
+            }
+        }
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int t = ty + 16 * i;
+            const float gt = gs[t], bt = beta[(base + t) * HV + hh];
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const int s2 = tx + 8 * j;
+                if (s2 > t) continue;
+                const float dec = expf(gt - gs[s2]);
+                Pp[t * CH + s2] = pq[i][j] * dec;
+                if (s2 < t) As[t * L + s2] = pk[i][j] * dec * bt;
+            }
+        }
+    }
+    __syncthreads();
+    // the diagonal blocks: T_bb = (I + A_bb)^-1, column c of block b by thread b*16 + c
+    if (tid < CH) {
+        const int b0 = (tid >> 4) * 16, cl = tid & 15, col = b0 + cl;
+        Ts[col * L + col] = 1.0f;
+        for (int i = cl + 1; i < 16; ++i) {
+            const int row = b0 + i;
+            float acc = -As[row * L + col];
+            for (int m = cl + 1; m < i; ++m) acc = fmaf(-As[row * L + b0 + m], Ts[(b0 + m) * L + col], acc);
+            Ts[row * L + col] = acc;
+        }
+    }
+    __syncthreads();
+    // off-diagonal blocks by distance d: X = sum_{k=j}^{i-1} A_ik T_kj (into ks, dead now), then T_ij = -T_ii X
+    float* X = ks;   // [3][16][16]
+    for (int d = 1; d < 4; ++d) {
+        const int np = 4 - d;
+        for (int o = tid; o < np * 256; o += 128) {
+            const int pj = o >> 8, r = (o >> 4) & 15, cc = o & 15;
+            const int bi = (pj + d) * 16, bj = pj * 16;
+            float acc = 0.0f, acc1 = 0.0f;
+            for (int m = bj; m < bi; m += 2) {   // block columns j .. i-1 of row bi + r of A, T rows m (zeros above the diagonal)
+                acc = fmaf(As[(bi + r) * L + m], Ts[m * L + bj + cc], acc);
+                acc1 = fmaf(As[(bi + r) * L + m + 1], Ts[(m + 1) * L + bj + cc], acc1);
+            }
+            X[o] = acc + acc1;
+        }
+        __syncthreads();
+        for (int o = tid; o < np * 256; o += 128) {
+            const int pj = o >> 8, r = (o >> 4) & 15, cc = o & 15;
+            const int bi = (pj + d) * 16, bj = pj * 16;
+            float acc = 0.0f;
+            for (int m = 0; m <= r; ++m) acc = fmaf(Ts[(bi + r) * L + bi + m], X[(pj << 8) + (m << 4) + cc], acc);
+            Ts[(bi + r) * L + bj + cc] = -acc;
+        }
+        __syncthreads();
+    }
+    for (int p = tid; p < CH * CH; p += 128) {
+        const int t = p / CH, s2 = p % CH;
+        if (s2 < t) Tp[p] = Ts[t * L + s2];
+    }
+}
+
+// ---------------------------------------------------------------- q4dev: fwd2 (FP32, parallel solve)
+// The same chunk math as gdn_chunk_fwd_kernel with the triangular solve as a product: the kkt kernel (INV) leaves T = (I + A)^-1 in A, so
+// delta = T rhs, and every per-chunk step is a small dense product spread over all 128 threads (warp w = tokens w*16..w*16+15 for U / QW,
+// the solve and o; rows w*32..w*32+31 of the state for its update; lane = value column).  No serial per-token chain, no per-token barrier.
+// FP32 throughout (rounding-level differences from the substitution).  Shared memory: the chunk's k and q rows, the state slice, rhs, delta.
+static_assert(S == 128 && NS == 32 && CH == 64, "fwd2: 4 warps x 16 tokens / x 32 state rows, 32 value columns");
+constexpr int FWD2_SMEM = (2 * CH * S + S * NS + 2 * CH * NS + 2 * CH) * (int) sizeof(float);
+__global__ void __launch_bounds__(128) gdn_chunk_fwd2_kernel(float* __restrict__ state, float* __restrict__ oc,
+                                                             const float* __restrict__ h,
+                                                             const float* __restrict__ beta,
+                                                             const float* __restrict__ gcum,
+                                                             const float* __restrict__ T,
+                                                             const float* __restrict__ P, int nchunks) {
+    extern __shared__ __align__(16) float sm2[];
+    float* Ks = sm2;               // [CH][S]
+    float* Qs = Ks + CH * S;       // [CH][S]
+    float* Wsm = Qs + CH * S;      // [S][NS]
+    float* R = Wsm + S * NS;       // [CH][NS]
+    float* D = R + CH * NS;        // [CH][NS]
+    float* ex = D + CH * NS;       // [CH][2]
+    const int hh = blockIdx.y, sl = blockIdx.x, j0 = sl * NS, qh = STRATA_GDN_QH(hh, HK, HV);
+    const int w = threadIdx.x >> 5, c = threadIdx.x & 31, col = j0 + c;
+    float Wr[32];
+#pragma unroll
+    for (int rr = 0; rr < 32; ++rr) {
+        Wr[rr] = state[((size_t) (w * 32 + rr) * HV + hh) * S + col];
+        Wsm[(w * 32 + rr) * NS + c] = Wr[rr];
+    }
+    const float rsqrt_S = rsqrtf((float) S);
+    for (int ch = 0; ch < nchunks; ++ch) {
+        const int64_t base = (size_t) ch * CH;
+        for (int i4 = threadIdx.x; i4 < CH * S / 4; i4 += blockDim.x) {
+            const int t = (i4 * 4) / S, j4 = (i4 * 4) % S;
+            *reinterpret_cast<float4*>(Ks + t * S + j4) = *reinterpret_cast<const float4*>(h + (base + t) * C + (size_t) HK * S + (size_t) qh * S + j4);
+            *reinterpret_cast<float4*>(Qs + t * S + j4) = *reinterpret_cast<const float4*>(h + (base + t) * C + (size_t) qh * S + j4);
+        }
+        const float sg = gcum[(base + CH - 1) * HV + hh];
+        if (threadIdx.x < CH) {
+            const float gc = gcum[(base + threadIdx.x) * HV + hh];
+            ex[2 * threadIdx.x] = expf(gc);
+            ex[2 * threadIdx.x + 1] = expf(sg - gc);
+        }
+        __syncthreads();   // k, q, the decays and the state slice (last chunk's update) are visible
+        const float* Tp = T + ((size_t) ch * HV + hh) * CH * CH;
+        const float* Pp = P + ((size_t) ch * HV + hh) * CH * CH;
+        float u[16], qw[16];
+#pragma unroll
+        for (int i = 0; i < 16; ++i) u[i] = qw[i] = 0.0f;
+#pragma unroll 2
+        for (int r = 0; r < S; r += 4) {
+            const float w0 = Wsm[r * NS + c], w1 = Wsm[(r + 1) * NS + c], w2 = Wsm[(r + 2) * NS + c], w3 = Wsm[(r + 3) * NS + c];
+#pragma unroll
+            for (int i = 0; i < 16; ++i) {
+                const int t = w * 16 + i;
+                const float4 k4 = *reinterpret_cast<const float4*>(Ks + t * S + r);
+                const float4 q4 = *reinterpret_cast<const float4*>(Qs + t * S + r);
+                u[i] = fmaf(k4.w, w3, fmaf(k4.z, w2, fmaf(k4.y, w1, fmaf(k4.x, w0, u[i]))));
+                qw[i] = fmaf(q4.w, w3, fmaf(q4.z, w2, fmaf(q4.y, w1, fmaf(q4.x, w0, qw[i]))));
+            }
+        }
+#pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            const int t = w * 16 + i;
+            const float b = beta[(base + t) * HV + hh];
+            const float v = h[(base + t) * C + (size_t) 2 * HK * S + (size_t) hh * S + col];
+            R[t * NS + c] = b * (v - ex[2 * t] * u[i]);
+        }
+        __syncthreads();   // every rhs row; Qs is dead: T and P go there (a global load inside the serial sums below is an L2 round trip per step)
+        float* Ts = Qs;
+        float* Ps = Qs + CH * CH;
+        for (int i4 = threadIdx.x; i4 < CH * CH / 4; i4 += blockDim.x) {
+            reinterpret_cast<float4*>(Ts)[i4] = reinterpret_cast<const float4*>(Tp)[i4];
+            reinterpret_cast<float4*>(Ps)[i4] = reinterpret_cast<const float4*>(Pp)[i4];
+        }
+        __syncthreads();
+#pragma unroll 4
+        for (int i = 0; i < 16; ++i) {
+            const int t = w * 16 + i;
+            float d = R[t * NS + c], d1 = 0.0f;
+            for (int s2 = 0; s2 < t; s2 += 2) {
+                d = fmaf(Ts[t * CH + s2], R[s2 * NS + c], d);
+                if (s2 + 1 < t) d1 = fmaf(Ts[t * CH + s2 + 1], R[(s2 + 1) * NS + c], d1);
+            }
+            D[t * NS + c] = d + d1;
+        }
+        __syncthreads();   // every delta row
+#pragma unroll 4
+        for (int i = 0; i < 16; ++i) {
+            const int t = w * 16 + i;
+            float o = ex[2 * t] * qw[i], o1 = 0.0f;
+            for (int s2 = 0; s2 <= t; s2 += 2) {
+                o = fmaf(Ps[t * CH + s2], D[s2 * NS + c], o);
+                if (s2 + 1 <= t) o1 = fmaf(Ps[t * CH + s2 + 1], D[(s2 + 1) * NS + c], o1);
+            }
+            oc[((base + t) * HV + hh) * S + col] = (o + o1) * rsqrt_S;
+        }
+        // W_out = exp(sigma) W_in + sum_s k_s exp(sigma - c_s) delta_s^T, rows w*32 .. w*32+31
+        const float sg_exp = ex[2 * (CH - 1)];
+#pragma unroll
+        for (int rr = 0; rr < 32; ++rr) Wr[rr] *= sg_exp;
+        for (int s2 = 0; s2 < CH; ++s2) {
+            const float ds = D[s2 * NS + c] * ex[2 * s2 + 1];
+#pragma unroll
+            for (int r4 = 0; r4 < 32; r4 += 4) {
+                const float4 k4 = *reinterpret_cast<const float4*>(Ks + s2 * S + w * 32 + r4);
+                Wr[r4] = fmaf(k4.x, ds, Wr[r4]);
+                Wr[r4 + 1] = fmaf(k4.y, ds, Wr[r4 + 1]);
+                Wr[r4 + 2] = fmaf(k4.z, ds, Wr[r4 + 2]);
+                Wr[r4 + 3] = fmaf(k4.w, ds, Wr[r4 + 3]);
+            }
+        }
+        __syncthreads();   // every reader of Ks / Qs / Wsm / D is done before the next chunk restages them
+#pragma unroll
+        for (int rr = 0; rr < 32; ++rr) Wsm[(w * 32 + rr) * NS + c] = Wr[rr];
+    }
+#pragma unroll
+    for (int rr = 0; rr < 32; ++rr) state[((size_t) (w * 32 + rr) * HV + hh) * S + col] = Wr[rr];
 }
 
 // ---------------------------------------------------------------- wmma (m16n16k16) variant
@@ -561,7 +819,7 @@ void gdn_chunk_recurrence(float* state, const float* h, const float* gate, const
         dev = 0;
     }
 #if !defined(__HIPCC__)
-    const bool wmma_ok = gdn_chunk_cc_of(dev) == 70;
+    const bool wmma_ok = gdn_chunk_cc_of(dev) == 70 || (gdn_chunk_cc_of(dev) >= 80 && forced == 1);   // q4dev: STRATA_GDN_CHUNK=1 = the wmma variant on sm_80+ too
 #else
     const bool wmma_ok = false;
 #endif
@@ -573,12 +831,16 @@ void gdn_chunk_recurrence(float* state, const float* h, const float* gate, const
     static std::mutex attr_mu;
     static bool attr_done[64] = {};
     static bool wmma_attr[64] = {};
+    static bool fwd2_attr[64] = {};
     {
         std::lock_guard<std::mutex> lk(attr_mu);
         if (dev >= 0 && dev < 64 && !attr_done[dev]) {
-            const cudaError_t ek = cudaFuncSetAttribute(gdn_chunk_kkt_kernel,
+            const cudaError_t ek = cudaFuncSetAttribute(gdn_chunk_kkt_kernel<false>,
                                                         cudaFuncAttributeMaxDynamicSharedMemorySize,
                                                         KKT_SMEM_BYTES);
+            cudaFuncSetAttribute(gdn_chunk_kkt_kernel<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, KKT_SMEM_BYTES + CH * (CH + 1) * (int) sizeof(float));
+            cudaFuncSetAttribute(gdn_chunk_kkt_inv_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, KI_SMEM);
+            fwd2_attr[dev] = cudaFuncSetAttribute(gdn_chunk_fwd2_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, FWD2_SMEM) == cudaSuccess;
 #if !defined(__HIPCC__)
             const cudaError_t ew = cudaFuncSetAttribute(gdn_chunk_wmma_kernel,
                                                         cudaFuncAttributeMaxDynamicSharedMemorySize, WMMA_SMEM);
@@ -592,6 +854,12 @@ void gdn_chunk_recurrence(float* state, const float* h, const float* gate, const
         }
     }
     const bool use_wmma = wmma_ok && forced != 2 && dev >= 0 && dev < 64 && wmma_attr[dev];
+    // q4dev: the parallel-solve FP32 scan (fwd2) is the default on sm_80+ (STRATA_GDN_CHUNK=2: the serial FMA scan, =1: wmma)
+#if !defined(__HIPCC__)
+    const bool use_fwd2 = !use_wmma && (forced == 3 || (forced < 0 && gdn_chunk_cc_of(dev) >= 80)) && dev >= 0 && dev < 64 && fwd2_attr[dev];
+#else
+    const bool use_fwd2 = false;
+#endif
     Ws& w = ws();
     const size_t chunks_total = (size_t) (T64 / CH);
     w.ensure(chunks_total < SEG ? (chunks_total ? chunks_total : 1) : SEG);
@@ -620,8 +888,15 @@ void gdn_chunk_recurrence(float* state, const float* h, const float* gate, const
             check("wmma");
 #endif
         } else {
-            gdn_chunk_kkt_kernel<<<dim3((unsigned) nch, HV), 128, KKT_SMEM_BYTES, cs>>>(
-                w.A, w.P, h + t0 * C, beta + t0 * HV, w.gcum, nch);
+            static const bool ki_old = std::getenv("STRATA_GDN_KKT_OLD") != nullptr;
+            if (use_fwd2 && !ki_old)
+                gdn_chunk_kkt_inv_kernel<<<dim3((unsigned) nch, HV), 128, KI_SMEM, cs>>>(w.A, w.P, h + t0 * C, beta + t0 * HV, w.gcum, nch);
+            else if (use_fwd2)
+                gdn_chunk_kkt_kernel<true><<<dim3((unsigned) nch, HV), 128, KKT_SMEM_BYTES + CH * (CH + 1) * (int) sizeof(float), cs>>>(
+                    w.A, w.P, h + t0 * C, beta + t0 * HV, w.gcum, nch);
+            else
+                gdn_chunk_kkt_kernel<false><<<dim3((unsigned) nch, HV), 128, KKT_SMEM_BYTES, cs>>>(
+                    w.A, w.P, h + t0 * C, beta + t0 * HV, w.gcum, nch);
             check("kkt");
         }
         if (prof) {
@@ -630,7 +905,11 @@ void gdn_chunk_recurrence(float* state, const float* h, const float* gate, const
             cudaEventElapsedTime(&ms[1], pe0, pe1);
             cudaEventRecord(pe0, cs);
         }
-        if (!use_wmma) {
+        if (use_fwd2) {
+            gdn_chunk_fwd2_kernel<<<dim3(NSE, HV), 128, FWD2_SMEM, cs>>>(state, oc + t0 * HV * S, h + t0 * C, beta + t0 * HV,
+                                                                       w.gcum, w.A, w.P, nch);
+            check("fwd2");
+        } else if (!use_wmma) {
             gdn_chunk_fwd_kernel<<<dim3(NSE, HV), 128, 0, cs>>>(state, oc + t0 * HV * S, h + t0 * C, beta + t0 * HV,
                                                                 w.gcum, w.A, w.P, nch);
             check("fwd");

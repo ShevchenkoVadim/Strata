@@ -51,6 +51,10 @@ struct EngineOptions {
     // q4dev layer split: a stage runs the layers [layer_begin, layer_end) (-1 = to the end).  The first stage embeds the tokens; a later one starts from the streams
     // the previous stage left in its io_streams() buffer; only the last stage runs the final mixer, the head, the argmax and the accept kernel.
     int layer_begin = 0, layer_end = -1;
+    // q4dev batch slots: contexts > 1 = that many conversation states (0 = the solo path, 1.. = the slots); needs kv_elastic, one more KvElastic per extra
+    // context in kv_ctx (owned by the caller, same expert source), and no Loop
+    int contexts = 1;
+    std::vector<KvElastic*> kv_ctx;
 };
 
 class Mixers;   // q4_mixers.hpp
@@ -128,6 +132,7 @@ public:
     // count and calls spec_commit_keep: lossless speculative SAMPLING with the greedy drafts as point-mass proposals, penalties and filters applied on the host)
     bool spec_launch(const int* ids, int N, std::string& err, bool sample = false);
     bool spec_logits(float* host, int N, std::string& err);                  // blocking: the N x V logits of the sampling window
+    bool topk_rows(int N, uint64_t* keys, int* nf, std::string& err);      // q4dev, blocking: the top-64 keys (q4_topk.hpp) + non-finite counts of the first N logit rows
     bool spec_commit_keep(int keep, int next_tok, std::string& err);       // commit graph with the host's accepted count (keep in 1..N, next_tok: the token that follows the kept rows)
     void spec_finish(int keep);
     struct SpecDev { const int* ids; const int* am; const int* keep; const int* p0; const float* R; };
@@ -141,6 +146,16 @@ public:
     std::string profile_report(bool reset = true);
     EngineOptions opt;
     double last_forward_ms = 0;
+
+    // ---- q4dev batch slots (opt.contexts > 1; q4_mixers.hpp).  Every call above works on the ACTIVE context (set_ctx; 0 = the solo path: decode graphs and
+    // speculative windows run only there).  ctx_copy: context src's state at its position onto dst (dst's position = src's).  forward_rows: one decode step of B
+    // distinct contexts, row r = the next token ids[r] of context ctx[r]; the last stage returns the B rows' logits.  Eager (no graphs).
+    int n_ctx() const;
+    int ctx() const;
+    int pos_of(int c) const;
+    bool set_ctx(int c, std::string& err);
+    bool ctx_copy(int src, int dst, std::string& err);
+    bool forward_rows(const int* ids, int B, const int* ctx, std::vector<float>* logits, std::string& err);
 
 private:
     struct Impl;
@@ -197,6 +212,7 @@ public:
     bool window_ok(int N) const;
     bool spec_launch(const int* ids, int N, std::string& err, bool sample = false);
     bool spec_logits(float* host, int N, std::string& err);
+    bool topk_rows(int N, uint64_t* keys, int* nf, std::string& err);   // q4dev: of the last stage (after forward / forward_rows / spec_launch)
     bool spec_commit_keep(int keep, int next_tok, std::string& err);
     void spec_finish(int keep);
     SpecDev spec_dev() const;
@@ -204,6 +220,14 @@ public:
     cudaStream_t stream() const;
     const std::map<std::string, std::vector<float>>& captures() const;
     std::string profile_report(bool reset = true);
+    // q4dev batch slots (Q4Stage): on every stage, after the queued work
+    int n_ctx() const { return st_.empty() ? 1 : st_.back()->n_ctx(); }
+    int ctx() const { return st_.empty() ? 0 : st_.back()->ctx(); }
+    int pos_of(int c) const;
+    bool set_ctx(int c, std::string& err);
+    bool ctx_copy(int src, int dst, std::string& err);
+    bool forward_rows(const int* ids, int B, const int* ctx, std::vector<float>* logits, std::string& err);
+    bool clear_picture_rows(std::string& err);   // a picture request's rows off the first stage after its prompt was read (the table of its context stays)
     EngineOptions opt;           // the last stage's (max_tokens, max_ctx, logits_rows are the same in every stage)
     double last_forward_ms = 0;
 

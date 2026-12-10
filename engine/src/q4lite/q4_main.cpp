@@ -78,6 +78,7 @@ struct Opts {
     int vram_cap_mib = 0;               // --vram-cap-mib N: tests: an emulated card of N MiB (a ballast holds the rest)
     int kv_init_cells = 8192;           // --kv-init-cells N: KV cells mapped at start with --elastic
     int ring_slots = 0;                 // --ring-slots N: slots of the SSD tier's pinned ring (default 1024)
+    std::string ple_io;                 // q4dev: --ple-io direct|mmap|ram (env STRATA_Q4_PLE_IO wins): how the PLE table is read (default direct = unbuffered SSD reads)
     long long ram_budget_mib = -1;      // --ram-budget-mib N: pinned RAM the expert tier may hold; the coldest experts beyond it are read from the model file (the SSD tier). -1 auto: physical RAM less 10 GiB; 0: no limit
 };
 
@@ -113,6 +114,7 @@ bool parse_args(int argc, char** argv, Opts& o) {
         auto next = [&]() -> const char* { return i + 1 < argc ? argv[++i] : ""; };
         if (a == "--model" || a == "--native") o.model = next();
         else if (a == "--ple-gguf") o.ple = next();
+        else if (a == "--ple-io") o.ple_io = next();
         else if (a == "--serve") o.serve = true;
         else if (a == "--chunk") o.max_tokens = std::atoi(next());
         else if (a == "--max-context") o.max_ctx = std::atoi(next());
@@ -189,6 +191,17 @@ void topk_row(const float* lg, int V, int K, int* ids, float* vals, float& lse) 
 }  // namespace
 
 int main(int argc, char** argv) {
+    // q4dev (2026-12-09): the decode selection of the QSA layers (block scores + top-k over n/4 pooled keys, every attention layer and drafter step) on
+    // Ampere took the one-CTA wide top-k (26 us at 16K -> 122-129 us at 258K per call) and the shuffle scorer; the Turing kernels give the same ids and
+    // are flat: split top-k ~30 us at any context, halve scorer 105 -> 60 us for a 3-query window at 258K (q4dev/tools/decode_sel_bench.cpp, RTX 3090).
+    // Only the decode calls (no block count) use them.  An explicit STRATA_TOPK_SPLIT / STRATA_SCORES_HALVE (0) still wins.
+#if !defined(_WIN32)
+    setenv("STRATA_TOPK_SPLIT", "1", 0);
+    setenv("STRATA_SCORES_HALVE", "1", 0);
+#else
+    if (!std::getenv("STRATA_TOPK_SPLIT")) _putenv_s("STRATA_TOPK_SPLIT", "1");
+    if (!std::getenv("STRATA_SCORES_HALVE")) _putenv_s("STRATA_SCORES_HALVE", "1");
+#endif
     Opts o;
     if (!parse_args(argc, argv, o)) return 2;
     // the MTP drafter (203 MiB weights, 254 MiB experts, 147 MiB scratch + KV) and the graphs of its verify window are allocated AFTER the experts took the card: they come out of the reserve.
@@ -250,6 +263,7 @@ int main(int argc, char** argv) {
         int dev = 0, lb = 0, le = -1;
         GpuModel model;
         KvElastic kv;
+        std::vector<std::unique_ptr<KvElastic>> kv_ctx;   // q4dev batch slots: one per slot context
         Q4Stage stage;
         ElasticExperts el;
         EngineOptions eo;
@@ -302,8 +316,16 @@ int main(int argc, char** argv) {
     strata::kernels::PleTable ple;
     if (!o.ple.empty()) {
         strata::kernels::PleIoOptions io;
+        // q4dev: ram = the table mapped, faulted in by 16 threads and locked (no SSD read on the token path: the drafter's window rows are only known
+        // after the drafter, and Direct mode read them from the SSD while both cards waited, ~1 ms a round); mmap = mapped, page cache; direct = stock
+        std::string pio = o.ple_io;
+        if (const char* e = std::getenv("STRATA_Q4_PLE_IO")) pio = e;
+        if (pio == "ram" || pio == "mmap") { io.mode = strata::kernels::PleIo::Mmap; io.lock = pio == "ram"; }
+        const auto tp0 = std::chrono::steady_clock::now();
         if (!ple.open(o.ple, err, io)) { std::fprintf(stderr, "PLE open: %s\n", err.c_str()); return 1; }
-        std::printf("PLE table %s: %llu rows\n", ple.format(), static_cast<unsigned long long>(ple.rows()));
+        std::printf("PLE table %s: %llu rows, read %s (%.1f s)\n", ple.format(), static_cast<unsigned long long>(ple.rows()),
+                    pio == "ram" ? (ple.locked() ? "from RAM (locked)" : "from RAM (mapped, NOT locked)") : pio == "mmap" ? "through the page cache" : "from the SSD (direct)",
+                    std::chrono::duration<double>(std::chrono::steady_clock::now() - tp0).count());
     }
     EngineOptions eo;
     eo.max_tokens = o.max_tokens;
@@ -324,6 +346,14 @@ int main(int argc, char** argv) {
         eo.loop_file = o.loop_file;
         eo.loop_coda = o.loop_coda == "auto" ? (tier.find("compact") != std::string::npos ? "compact" : "universal") : o.loop_coda;
     }
+    // q4dev batch slots (parallel requests): STRATA_Q4_BATCH=N slot contexts beside the solo path (serve, elastic tier, no Loop); the server learns N from INFO batch_slots
+    int batch_slots = 0;
+    if (const char* b = std::getenv("STRATA_Q4_BATCH")) batch_slots = std::max(0, std::min(8, std::atoi(b)));
+    if (batch_slots > 0 && (!o.serve || el_mode != 1 || eo.loop_passes >= 2)) {
+        std::fprintf(stderr, "q4dev: STRATA_Q4_BATCH needs --serve, the elastic tier and no Loop: batch slots off\n");
+        batch_slots = 0;
+    }
+    eo.contexts = 1 + batch_slots;
     std::vector<uint32_t> hot_order;
     std::string how = "expert id order";
     if (o.expert_order != "id" && !expert_hot_order(f, hot_order, how)) { std::fprintf(stderr, "expert order: %s\n", how.c_str()); return 1; }
@@ -353,6 +383,11 @@ int main(int argc, char** argv) {
         R.eo.layer_begin = R.lb;
         R.eo.layer_end = R.le;
         if (el_mode) R.eo.kv_elastic = &R.kv;
+        R.eo.kv_ctx.clear();
+        for (int k = 0; k < batch_slots; ++k) {
+            R.kv_ctx.push_back(std::make_unique<KvElastic>());
+            R.eo.kv_ctx.push_back(R.kv_ctx.back().get());
+        }
         if (!R.stage.init(R.model, R.eo, o.ple.empty() ? nullptr : &ple, err)) { std::fprintf(stderr, "engine (stage %zu): %s\n", si, err.c_str()); return 1; }
         if (el_mode == 1) {
             const uint64_t freeb = q4_free_device_bytes(R.dev);
@@ -366,13 +401,18 @@ int main(int argc, char** argv) {
                 const int le_ = R.le < 0 ? R.model.cfg.n_layers : R.le;
                 for (int il = R.lb; il < le_; ++il) for (int e = 0; e < R.model.cfg.n_exp; ++e) stage_eb += f.expert(il, e).body_bytes;
                 const uint64_t pneed = R.model.packed_need();
-                const bool pack_env = std::getenv("STRATA_Q4_PACK") && std::atoi(std::getenv("STRATA_Q4_PACK")) != 0;
-                const bool fits = freeb > pneed + (final_reserve_mb << 20) + lazy + stage_eb;
-                if (!std::getenv("STRATA_Q4_NO_PACK") && (fits || pack_env)) {
+                bool pack_env = std::getenv("STRATA_Q4_PACK") && std::atoi(std::getenv("STRATA_Q4_PACK")) != 0;
+                if (const char* ps = std::getenv("STRATA_Q4_PACK_STAGES"))   // q4dev: packed copies on these stages only (comma list of stage indices, e.g. "1" = the 3090 of the split)
+                    pack_env = std::string(",") + ps + "," != std::string(",,") && (std::string(",") + ps + ",").find("," + std::to_string(si) + ",") != std::string::npos;
+                const bool fits = freeb + R.model.side_bytes() > pneed + (final_reserve_mb << 20) + lazy + stage_eb;   // q4dev: the S8_K originals go once packed
+                if (!std::getenv("STRATA_Q4_NO_PACK") && (std::getenv("STRATA_Q4_PACK_STAGES") ? pack_env : (fits || pack_env))) {
                     if (!R.model.build_packed_s8((final_reserve_mb << 20) + lazy, err)) { std::fprintf(stderr, "pack: %s\n", err.c_str()); return 1; }
                 }
-                std::printf("stage %zu: experts %.2f GiB, packed S8 %.2f GiB (%s), card free %.2f GiB, start floor %.0f MiB\n", si, stage_eb / 1073741824.0, R.model.packed_bytes / 1073741824.0,
-                            R.model.packed_bytes ? "made" : (fits ? "no room" : "would push experts off the card"), freeb / 1073741824.0, floor_b / 1048576.0);
+                if (std::getenv("STRATA_Q4_DENSE_BENCH")) R.model.dense_bench(std::atoi(std::getenv("STRATA_Q4_DENSE_BENCH")), 5);
+                if (std::getenv("STRATA_Q4_GEMV_BENCH")) R.model.gemv_bench(std::atoi(std::getenv("STRATA_Q4_GEMV_BENCH")) > 1 ? std::atoi(std::getenv("STRATA_Q4_GEMV_BENCH")) : 20);
+                std::printf("stage %zu: experts %.2f GiB, packed S8 %.2f GiB (%s), S8_K originals freed %.2f GiB, card free %.2f GiB, start floor %.0f MiB\n", si, stage_eb / 1073741824.0,
+                            R.model.packed_bytes / 1073741824.0, R.model.packed_bytes ? "made" : (fits ? "no room" : "would push experts off the card"), R.model.orig_freed / 1073741824.0,
+                            freeb / 1073741824.0, floor_b / 1048576.0);
             }
             ElasticOptions eopt;
             eopt.floor_bytes = floor_b;
@@ -381,6 +421,7 @@ int main(int argc, char** argv) {
             eopt.layer_begin = R.lb;
             eopt.layer_end = R.le;
             eopt.kv_reserve_bytes = R.kv.full_bytes_total() > R.kv.mapped_bytes() ? R.kv.full_bytes_total() - R.kv.mapped_bytes() : 0;
+            for (auto& k : R.kv_ctx) eopt.kv_reserve_bytes += k->full_bytes_total() > k->mapped_bytes() ? k->full_bytes_total() - k->mapped_bytes() : 0;
             if (o.ram_budget_mib >= 0) eopt.ram_budget_bytes = static_cast<uint64_t>(o.ram_budget_mib) << 20;
             else {   // auto: leave 10 GiB of the physical RAM to the system, the PLE table's reads and the rest; fewer than that and nothing is held back
                 const uint64_t phys = strata::platform::total_physical_memory();
@@ -390,6 +431,7 @@ int main(int argc, char** argv) {
             eopt.order = hot_order;
             if (!R.el.init(f, R.model, eopt, err)) { std::fprintf(stderr, "elastic experts (stage %zu): %s\n", si, err.c_str()); return 1; }
             R.kv.set_source(&R.el);
+            for (auto& k : R.kv_ctx) k->set_source(&R.el);
             if (R.model.stager) R.stage.set_graphs(false);   // the SSD tier syncs the stream at every MoE layer
             std::printf("experts: %d in VRAM (%.2f GiB), %d in pinned host memory (%.2f GiB), ranked by %s; card free before %.2f GiB (elastic)\n", R.model.experts_vram, R.model.expert_vram_bytes / 1073741824.0,
                         R.model.experts_host, R.model.expert_host_bytes / 1073741824.0, how.c_str(), freeb / 1073741824.0);
@@ -466,6 +508,7 @@ int main(int argc, char** argv) {
         if (sl != std::string::npos) sc.model_base = sc.model_base.substr(sl + 1);
         for (char& ch : sc.model_base) if (ch == ' ') ch = '_';
         if (use_mtp) { sc.mtp = &mtp; sc.spec_k = std::min(3, std::max(1, o.spec)); }
+        sc.batch_slots = batch_slots;
         if (el_mode == 1) {
             sc.after_warmup = [&]() {
                 for (size_t si = 0; si < stages.size(); ++si) {
@@ -474,6 +517,14 @@ int main(int argc, char** argv) {
                     const auto tf = std::chrono::steady_clock::now();
                     const int64_t added = R.el.fill_to_floor(final_reserve_mb << 20);
                     if (R.model.experts_host == 0) R.stage.release_stager();
+                    // q4dev: the KV grows into the card's free memory above the reserve before it takes experts (STRATA_Q4_KV_FREE_FLOOR_MIB; 0 = stock: experts only).
+                    // With every expert on the card fill_to_floor maps nothing, and the start floor's headroom (~1-2 GiB) stayed unused while the KV evicted experts.
+                    {
+                        const char* kf = std::getenv("STRATA_Q4_KV_FREE_FLOOR_MIB");
+                        const long long fl = kf ? std::atoll(kf) : static_cast<long long>(final_reserve_mb);
+                        R.kv.set_free_floor(fl > 0 ? static_cast<uint64_t>(fl) << 20 : 0);
+                        for (auto& k : R.kv_ctx) k->set_free_floor(fl > 0 ? static_cast<uint64_t>(fl) << 20 : 0);
+                    }
                     const uint64_t fr = q4_free_device_bytes(R.dev);
                     std::fprintf(stderr, "q4dev: fill to floor %llu MiB (stage %zu, device %d): +%lld chunks (%.2f GiB) in %.1f s; experts: %d in VRAM (%.2f GiB), %d in pinned host memory (%.2f GiB); card free %.0f MiB\n%s\n",
                                  static_cast<unsigned long long>(final_reserve_mb), si, R.dev, static_cast<long long>(added), added * (R.el.granularity() / 1073741824.0),
@@ -603,7 +654,7 @@ int main(int argc, char** argv) {
             const int co = static_cast<int>(j.at("cont_offset").i());
             const int rows = j.get("rows") ? static_cast<int>(j.at("rows").i()) : 160;
             const int P = static_cast<int>(ids.size());
-            if (co + rows > P - 1 || rows > eo.max_tokens) { std::fprintf(stderr, "job %s: bad cont_offset / rows\n", id.c_str()); return 1; }
+            if (co + rows > P - 1) { std::fprintf(stderr, "job %s: bad cont_offset / rows\n", id.c_str()); return 1; }
             const auto t0 = std::chrono::steady_clock::now();
             double fwd_ms = 0;   // engine time of the prefill chunks (without the host top-k of the logits)
             eng.reset();
@@ -614,7 +665,8 @@ int main(int argc, char** argv) {
             bool nan = false;
             int a = 0;
             while (a < P - 1) {
-                const int n = std::min(o.max_tokens, P - 1 - a);
+                int n = std::min(o.max_tokens, P - 1 - a);
+                if (a < co + rows && a + n > co + rows) n = co + rows - a;   // q4dev: a chunk ends where the scored rows end (small --max-tokens: the decode GEMV path)
                 const int b = a + n;
                 // rows needed inside [a, b): positions co .. co+rows-1
                 const int lo_p = std::max(a, co), hi_p = std::min(b, co + rows);

@@ -68,7 +68,16 @@ struct Layer {
 
 // out[t][r] = W_row(r) . x_t for an S_K matrix.  N == 1 reads the packed copy of an S8_K matrix when the model built one (Ling's gemv_s8p1: aligned wide loads, bit-identical to gemv_sk).
 inline void gemv_dense(const DevMat& m, const float* x, int N, float* out, int out_stride, cudaStream_t s) {
-    if (N <= 4 && m.qp && m.ep) gpu::gemv_s8_split(m.qp, m.ep, m.rows, m.cols, x, N, out, out_stride, s);
+    if (N > 4 && !m.p) {   // q4dev: the S8_K original was freed (only the packed copy): prefill batches take the int8 GEMM on the packed layout, small batches 4 rows at a time
+        if (gpu::g_dense_tc_min_n > 0 && N >= gpu::g_dense_tc_min_n && gpu::dense_gemm(nullptr, m.code, m.rows, m.cols, m.qp, m.ep, x, N, out, out_stride, s)) return;
+        for (int t = 0; t < N; t += 4) gemv_dense(m, x + static_cast<size_t>(t) * m.cols, N - t < 4 ? N - t : 4, out + static_cast<size_t>(t) * out_stride, out_stride, s);
+        return;
+    }
+    if (N <= 4 && m.qp && m.ep) {
+        if ((gpu::g_gemv_v2 & 1) && m.rows >= 512 && gpu::gemv_s8_rows(m.qp, m.ep, m.rows, m.cols, x, N, out, out_stride, s)) return;   // q4dev v2
+        gpu::gemv_s8_split(m.qp, m.ep, m.rows, m.cols, x, N, out, out_stride, s);
+    }
+    else if (N <= 4 && (gpu::g_gemv_v2 & (m.code == 6 ? 2 : 4)) && gpu::gemv_sk_rows(m.p, m.code, m.rows, m.cols, x, N, out, out_stride, s)) return;   // q4dev: bit-identical to gemv_sk
     else if (N > 1 && gpu::g_dense_tc_min_n > 0 && N >= gpu::g_dense_tc_min_n && gpu::dense_gemm(m.p, m.code, m.rows, m.cols, m.qp, m.ep, x, N, out, out_stride, s)) return;   // prefill batches: tensor cores (q4_prefill.hpp)
     else ling32::gpu::gemv_sk(m.p, m.code, m.rows, m.cols, x, false, N, out, out_stride, false, s);
 }
@@ -120,7 +129,13 @@ public:
     // when less than keep_free bytes of device memory would remain
     bool build_packed_s8(uint64_t keep_free, std::string& err);
     uint64_t packed_need();   // q4dev: the bytes build_packed_s8 would allocate
+    void gemv_bench(int reps);
+    void dense_bench(int N, int reps);   // q4dev (STRATA_Q4_DENSE_BENCH=N): the prefill dense GEMM of every distinct matrix shape at N tokens, tensor-core modes 0 / 8 (STRATA_Q4_DENSE_BENCH_MODES)   // q4dev (STRATA_Q4_GEMV_BENCH): every dense matrix of this model, decode order, plain S_K GEMV vs the packed copies, N = 1..4
     uint64_t packed_bytes = 0;
+    // q4dev: the S8_K originals of the packable matrices live in their own device block (side_); once every one of them has its packed copy, build_packed_s8 frees
+    // the block and sets their p to nullptr (gemv_dense then reads only the packed copy).  STRATA_Q4_PACK_KEEP_ORIG=1: they stay in the trunk arena (the old layout).
+    uint64_t side_bytes() const { return side_ ? side_size_ : 0; }   // the bytes freeing the originals would give back (0 = not separable)
+    uint64_t orig_freed = 0;                                          // bytes given back
     void release();
 
     Q4Cfg cfg;
@@ -143,6 +158,8 @@ public:
 private:
     uint8_t* arena_ = nullptr;
     size_t arena_size_ = 0;
+    uint8_t* side_ = nullptr;          // q4dev: the packable S8_K originals (see side_bytes)
+    size_t side_size_ = 0;
     uint8_t* sec4_ = nullptr;
     uint8_t* h_embed_buf_ = nullptr;
     uint8_t* h_sec4_ = nullptr;        // pinned host block of the experts that do not fit the card (load_experts)

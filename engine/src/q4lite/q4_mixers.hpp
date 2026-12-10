@@ -59,6 +59,23 @@ public:
     virtual bool attn_window(int il, const float* x, const float* xr, int n, float* y, cudaStream_t s, std::string& err) { (void)il; (void)x; (void)xr; (void)n; (void)y; (void)s; err = "windows: not supported"; return false; }
     virtual bool commit_window(int n, const int32_t* keep_dev, cudaStream_t s, std::string& err) { (void)n; (void)keep_dev; (void)s; err = "windows: not supported"; return false; }
     virtual void window_committed(int pos0, int n_keep) { (void)pos0; (void)n_keep; }
+
+    // ---- q4dev batch slots (EngineOptions::contexts > 1).  A context = one conversation's state (GDN recurrent state + conv history, KV + indexer state, the
+    // device decode position, the host position trackers, its own elastic KV).  Context 0 is the solo path (windows, decode graphs); every other call above works
+    // on the ACTIVE context (set_ctx swaps it in; O(1), the buffers keep their addresses, so graphs captured on context 0 stay valid).  No pending window may be
+    // open when the context changes.
+    virtual int n_ctx() const { return 1; }
+    virtual bool set_ctx(int c, std::string& err) { if (c == 0) return true; err = "contexts: not supported"; return false; }
+    // the state of context src at position pos (everything [0, pos) + the recurrent state after it) onto context dst, on s (D2D; the caller synchronises)
+    virtual bool ctx_copy(int src, int dst, int pos, cudaStream_t s, std::string& err) { (void)src; (void)dst; (void)pos; (void)s; err = "contexts: not supported"; return false; }
+    // KV room for `cells` positions in context c
+    virtual bool ensure_ctx_of(int c, int cells, std::string& err) { (void)c; (void)cells; (void)err; return true; }
+    // a batched decode step: row r (0..B-1) is the next token of context ctx[r] at position pos[r] (distinct contexts).  set_rows_pos writes the device positions
+    // of those contexts (and the host trackers to pos + 1); gdn_rows / attn_rows = gdn() / attn_decode() for B rows, each on its own context's state.
+    virtual bool set_rows_pos(int B, const int* ctx, const int* pos, cudaStream_t s, std::string& err) { (void)B; (void)ctx; (void)pos; (void)s; err = "contexts: not supported"; return false; }
+    virtual void set_rows_tables(int B, const int32_t* const* tabs) { (void)B; (void)tabs; }   // the M-RoPE table of each row's context (attn_rows registers it per row)
+    virtual bool gdn_rows(int il, const float* x, const float* xr, int B, const int* ctx, float* y, cudaStream_t s, std::string& err) { (void)il; (void)x; (void)xr; (void)B; (void)ctx; (void)y; (void)s; err = "contexts: not supported"; return false; }
+    virtual bool attn_rows(int il, const float* x, const float* xr, int B, const int* ctx, float* y, cudaStream_t s, std::string& err) { (void)il; (void)x; (void)xr; (void)B; (void)ctx; (void)y; (void)s; err = "contexts: not supported"; return false; }
 };
 
 // Defined by the implementation (q4_mixers_fn.cu): a new instance of the production mixers
